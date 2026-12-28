@@ -1,4 +1,4 @@
-//! Builds pipelines and reads the driver's statistics about them. Nothing is drawn.
+//! Builds pipelines and reads what the driver says about them.
 
 use ash::{Device, Entry, Instance, khr, vk};
 use ffxivk_shaders::{
@@ -15,11 +15,16 @@ const STATISTICS: &CStr = c"VK_KHR_pipeline_executable_properties";
 
 pub struct Gpu {
     _entry: Entry,
-    instance: Instance,
-    device: Device,
+    pub instance: Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: Device,
     statistics: khr::pipeline_executable_properties::Device,
     pub name: String,
 }
+
+/// Shaders are optimised for this depth format, and for this format for every render target that takes floats.
+pub const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
+pub const COLOR: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 /// Driver statistics by executable (`Vertex Shader` and so on) and by name.
 pub type Statistics = BTreeMap<(String, String), f64>;
@@ -28,9 +33,10 @@ pub type Statistics = BTreeMap<(String, String), f64>;
 pub struct Pair<'a> {
     gpu: &'a Gpu,
     modules: [vk::ShaderModule; 2],
-    interfaces: [Interface; 2],
-    set_layouts: [vk::DescriptorSetLayout; 2],
-    layout: vk::PipelineLayout,
+    /// Of the vertex and the pixel shader, like the sets.
+    pub interfaces: [Interface; 2],
+    pub set_layouts: [vk::DescriptorSetLayout; 2],
+    pub layout: vk::PipelineLayout,
 }
 
 impl Gpu {
@@ -86,6 +92,7 @@ impl Gpu {
             Ok(Self {
                 _entry: entry,
                 instance,
+                physical,
                 device,
                 statistics,
                 name,
@@ -142,6 +149,53 @@ impl Gpu {
         Ok(pair)
     }
 
+    fn read_listings(&self, pipeline: vk::Pipeline) -> Result<Vec<Listing>> {
+        let mut found = Vec::new();
+        // SAFETY: the pipeline is alive and was created for capturing internal representations. The first call to the
+        // raw function gives each size, and the second fills buffers of those sizes.
+        unsafe {
+            let executables = self.statistics.get_pipeline_executable_properties(
+                &vk::PipelineInfoKHR::default().pipeline(pipeline),
+            )?;
+            for (index, executable) in executables.iter().enumerate() {
+                let info = vk::PipelineExecutableInfoKHR::default()
+                    .pipeline(pipeline)
+                    .executable_index(index as u32);
+                let mut listings = self
+                    .statistics
+                    .get_pipeline_executable_internal_representations(&info)?;
+                let mut texts: Vec<Vec<u8>> = listings
+                    .iter()
+                    .map(|listing| vec![0; listing.data_size])
+                    .collect();
+                for (listing, text) in listings.iter_mut().zip(&mut texts) {
+                    listing.p_data = text.as_mut_ptr().cast();
+                }
+                let mut count = listings.len() as u32;
+                (self
+                    .statistics
+                    .fp()
+                    .get_pipeline_executable_internal_representations_khr)(
+                    self.device.handle(),
+                    &info,
+                    &mut count,
+                    listings.as_mut_ptr(),
+                )
+                .result()?;
+                for (listing, text) in listings.iter().zip(texts) {
+                    found.push(Listing {
+                        stage: executable.name_as_c_str()?.to_string_lossy().into_owned(),
+                        name: listing.name_as_c_str()?.to_string_lossy().into_owned(),
+                        text: String::from_utf8_lossy(&text)
+                            .trim_end_matches('\0')
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
     fn read_statistics(&self, pipeline: vk::Pipeline) -> Result<Statistics> {
         let mut found = Statistics::new();
         // SAFETY: the pipeline is alive and was created for capturing statistics, and `format` says which value is set.
@@ -173,6 +227,14 @@ impl Gpu {
     }
 }
 
+/// A listing that the driver gives of one stage: its intermediate code or the machine code.
+pub struct Listing {
+    /// `Vertex Shader` and so on.
+    pub stage: String,
+    pub name: String,
+    pub text: String,
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: every `Pair` borrows the `Gpu`, so nothing made from the device is left.
@@ -184,6 +246,10 @@ impl Drop for Gpu {
 }
 
 impl Pair<'_> {
+    pub fn device(&self) -> &Device {
+        &self.gpu.device
+    }
+
     /// Creates the pipeline and returns how long the driver took.
     pub fn time(&self) -> Result<Duration> {
         let start = Instant::now();
@@ -202,7 +268,17 @@ impl Pair<'_> {
         statistics
     }
 
-    fn create(&self, flags: vk::PipelineCreateFlags) -> Result<vk::Pipeline> {
+    /// Everything the driver shows of the code it generated.
+    pub fn listings(&self) -> Result<Vec<Listing>> {
+        let pipeline =
+            self.create(vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR)?;
+        let listings = self.gpu.read_listings(pipeline);
+        // SAFETY: the pipeline was just created and never used.
+        unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+        listings
+    }
+
+    pub fn create(&self, flags: vk::PipelineCreateFlags) -> Result<vk::Pipeline> {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -246,7 +322,7 @@ impl Pair<'_> {
         let mut formats = vec![vk::Format::UNDEFINED; targets];
         for output in outputs {
             formats[output.number as usize] = match output.format {
-                vk::Format::R32G32B32A32_SFLOAT => vk::Format::R16G16B16A16_SFLOAT,
+                vk::Format::R32G32B32A32_SFLOAT => COLOR,
                 integer => integer,
             };
         }
@@ -258,7 +334,7 @@ impl Pair<'_> {
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&writes);
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(&formats)
-            .depth_attachment_format(vk::Format::D32_SFLOAT);
+            .depth_attachment_format(DEPTH);
         let dynamic = vk::PipelineDynamicStateCreateInfo::default()
             .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
         let info = vk::GraphicsPipelineCreateInfo::default()

@@ -96,6 +96,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "ffxivk-shaders",
+ "half",
  "libloading",
 ]
 

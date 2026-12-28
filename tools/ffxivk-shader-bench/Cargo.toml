@@ -10,6 +10,7 @@ publish.workspace = true
 ash = "0.38"
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 ffxivk-shaders = { path = "../../crates/ffxivk-shaders" }
+half = "2"
 libloading = "0.8"
 
 [lints]

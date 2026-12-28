@@ -2,7 +2,7 @@
 
 use crate::Result;
 use ash::vk::{DescriptorType, Format, ImageViewType};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default)]
 pub struct Interface {
@@ -18,6 +18,8 @@ pub struct Descriptor {
     pub kind: DescriptorType,
     /// For images that are not multisampled.
     pub image: Option<Image>,
+    /// For images and samplers: whether the shader samples with a depth comparison.
+    pub compared: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +62,10 @@ pub fn reflect(module: &[u32]) -> Result<Interface> {
     let mut types = HashMap::new();
     let mut decorations = HashMap::new();
     let mut variables = Vec::new();
+    // Where loaded values come from, to find the images and samplers of depth comparisons.
+    let mut loads = HashMap::new();
+    let mut combined = HashMap::new();
+    let mut compared = HashSet::new();
     let mut at = HEADER;
     while at < module.len() {
         let length = (module[at] >> 16) as usize;
@@ -131,6 +137,22 @@ pub fn reflect(module: &[u32]) -> Result<Interface> {
                 types.insert(*id, Type::Pointer(*pointee));
             }
             (59, [pointer, id, storage, ..]) => variables.push((*pointer, *id, *storage)),
+            (61, [_, id, pointer, ..]) => {
+                loads.insert(*id, *pointer);
+            }
+            (86, [_, id, image, sampler]) => {
+                combined.insert(*id, [*image, *sampler]);
+            }
+            // The four ways to sample with a depth comparison, and gathering with one.
+            (89 | 90 | 93 | 94 | 97, [_, _, both, ..]) => {
+                compared.extend(
+                    combined
+                        .get(both)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|value| loads.get(value).copied()),
+                );
+            }
             (71, [id, decoration, value @ ..]) => {
                 decorations.insert(
                     (*id, *decoration),
@@ -181,6 +203,7 @@ pub fn reflect(module: &[u32]) -> Result<Interface> {
                 binding,
                 kind,
                 image,
+                compared: compared.contains(&id),
             });
         } else if let (Some(number), Some(Type::Scalar(format))) = (decoration(LOCATION), kind) {
             let location = Location { number, format };

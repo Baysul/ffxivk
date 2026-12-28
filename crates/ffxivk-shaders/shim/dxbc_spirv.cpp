@@ -1,5 +1,7 @@
-// A C interface to dxbc-spirv, built as a shared library that dxbc_spirv.rs loads:
+// A C interface to dxbc-spirv, built as a shared library that dxbc_spirv.rs loads. Our changes to dxbc-spirv are in the
+// patch next to this file:
 //
+//   patch -d <dxbc-spirv> -p1 < dxbc-spirv-dot-order.patch
 //   g++ -std=c++17 -O3 -fPIC -shared -I <dxbc-spirv> dxbc_spirv.cpp <dxbc-spirv>/build/libdxbc_spv.a -o libffxivk_dxbc.so
 
 #include "dxbc/dxbc_api.h"

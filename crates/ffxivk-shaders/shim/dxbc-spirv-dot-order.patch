@@ -1,0 +1,105 @@
+--- a/ir/passes/ir_pass_arithmetic.cpp
++++ b/ir/passes/ir_pass_arithmetic.cpp
+@@ -482,14 +482,20 @@
+   auto vectorType = srcA.getType().getBaseType(0u);
+   auto resultType = op->getType().getBaseType(0u).getBaseType();
+ 
++  /* Invariant outputs must not depend on how a compiler rearranges the
++   * chain, so treat anything that contributes to them as precise. */
++  bool isPrecise = bool(getFpFlags(*op) & (OpFlag::ePrecise | OpFlag::eInvariant));
++
+   auto e = std::find_if(m_dotFunctions.begin(), m_dotFunctions.end(), [
+     cOpCode     = op->getOpCode(),
+     cVectorType = vectorType,
+-    cResultType = resultType
++    cResultType = resultType,
++    cIsPrecise  = isPrecise
+   ] (const DotFunc& fn) {
+     return fn.opCode      == cOpCode &&
+            fn.vectorType  == cVectorType &&
+-           fn.resultType  == cResultType;
++           fn.resultType  == cResultType &&
++           fn.isPrecise   == cIsPrecise;
+   });
+ 
+   if (e == m_dotFunctions.end()) {
+@@ -497,6 +503,7 @@
+     fn.opCode = op->getOpCode();
+     fn.vectorType = srcA.getType().getBaseType(0u);
+     fn.resultType = resultType;
++    fn.isPrecise = isPrecise;
+ 
+     /* Declare actual conversion function */
+     auto paramA = m_builder.add(Op::DclParam(vectorType));
+@@ -532,6 +539,9 @@
+     if (isLegacy)
+       debugName << "_legacy";
+ 
++    if (isPrecise)
++      debugName << "_precise";
++
+     m_builder.add(Op::DebugName(fn.function, debugName.str().c_str()));
+ 
+     m_builder.setCursor(fn.function);
+@@ -544,31 +554,41 @@
+     auto mulOp = isLegacy ? OpCode::eFMulLegacy : OpCode::eFMul;
+     auto madOp = isLegacy ? OpCode::eFMadLegacy : OpCode::eFMad;
+ 
+-    /* Mark the multiply-add chain as precise so that compilers don't screw around with
++    /* Mark a precise multiply-add chain as such so that compilers don't screw around with
+      * it, otherwise we run into rendering issues in e.g. Trails through Daybreak. */
++    auto flags = isPrecise ? OpFlags(OpFlag::ePrecise) : OpFlags(0u);
++
++    /* D3D does not define the order of evaluation. Unless the result has to be precise,
++     * begin with the last component: it is often 1.0, and the multiplication goes away. */
++    uint32_t componentCount = vectorType.getVectorSize();
++
++    auto getComponent = [&] (uint32_t index) {
++      return m_builder.makeConstant(isPrecise ? index : componentCount - index - 1u);
++    };
++
+     SsaDef result = { };
+ 
+     if (isDotAdd) {
+       /* Load accumulator and use it in the multiply-add chain below */
+       result = m_builder.add(Op::ParamLoad(resultType, fn.function, paramC));
+     } else {
+-      auto a = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorA, m_builder.makeConstant(0u)));
+-      auto b = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorB, m_builder.makeConstant(0u)));
++      auto a = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorA, getComponent(0u)));
++      auto b = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorB, getComponent(0u)));
+ 
+       if (isLegacy && m_options.lowerMulLegacy)
+-        result = m_builder.add(emitMulLegacy(op->getType(), a, b).setFlags(OpFlag::ePrecise));
++        result = m_builder.add(emitMulLegacy(op->getType(), a, b).setFlags(flags));
+       else
+-        result = m_builder.add(Op(mulOp, op->getType()).setFlags(OpFlag::ePrecise).addOperands(a, b));
++        result = m_builder.add(Op(mulOp, op->getType()).setFlags(flags).addOperands(a, b));
+     }
+ 
+-    for (uint32_t i = (isDotAdd ? 0u : 1u); i < srcA.getType().getBaseType(0u).getVectorSize(); i++) {
+-      auto a = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorA, m_builder.makeConstant(i)));
+-      auto b = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorB, m_builder.makeConstant(i)));
++    for (uint32_t i = (isDotAdd ? 0u : 1u); i < componentCount; i++) {
++      auto a = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorA, getComponent(i)));
++      auto b = m_builder.add(Op::CompositeExtract(vectorType.getBaseType(), vectorB, getComponent(i)));
+ 
+       if (isLegacy && m_options.lowerMulLegacy)
+-        result = m_builder.add(emitMadLegacy(op->getType(), a, b, result).setFlags(OpFlag::ePrecise));
++        result = m_builder.add(emitMadLegacy(op->getType(), a, b, result).setFlags(flags));
+       else
+-        result = m_builder.add(Op(madOp, op->getType()).setFlags(OpFlag::ePrecise).addOperands(a, b, result));
++        result = m_builder.add(Op(madOp, op->getType()).setFlags(flags).addOperands(a, b, result));
+     }
+ 
+     m_builder.add(Op::Return(op->getType(), result));
+--- a/ir/passes/ir_pass_arithmetic.h
++++ b/ir/passes/ir_pass_arithmetic.h
+@@ -81,6 +81,7 @@
+     OpCode opCode = { };
+     BasicType vectorType = { };
+     ScalarType resultType = { };
++    bool isPrecise = false;
+     SsaDef function = { };
+   };
+ 
