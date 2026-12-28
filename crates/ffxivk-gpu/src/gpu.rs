@@ -29,6 +29,10 @@ pub enum Memory {
     Device,
 }
 
+/// RADV samples as D3D11 asks for when the name of the engine contains `DXVK` (`00-radv-defaults.conf` in Mesa). The game
+/// needs that: where a copy to half the size samples exactly between four texels, other programs get another one of them.
+const ENGINE: &CStr = c"ffxivk, with the D3D11 rules of DXVK";
+
 /// The handles belong together and the sizes to the device, so others can read but not replace them.
 pub struct Gpu {
     _entry: Entry,
@@ -73,7 +77,9 @@ impl Gpu {
         // SAFETY: plain Vulkan setup; every handle is used only while its parent is alive.
         unsafe {
             let entry = Entry::load()?;
-            let app = vk::ApplicationInfo::default().api_version(API_VERSION);
+            let app = vk::ApplicationInfo::default()
+                .api_version(API_VERSION)
+                .engine_name(ENGINE);
             let instance = entry.create_instance(
                 &vk::InstanceCreateInfo::default().application_info(&app),
                 None,
