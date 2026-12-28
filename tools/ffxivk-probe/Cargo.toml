@@ -1,0 +1,18 @@
+[package]
+name = "ffxivk-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ffxivk_probe"
+crate-type = ["cdylib"]
+
+[dependencies]
+bytemuck = "1"
+ffxivk-cmd-ir = { path = "../../crates/ffxivk-cmd-ir" }
+
+[lints]
+workspace = true

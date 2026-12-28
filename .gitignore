@@ -1,0 +1,11 @@
+/target/
+bin/
+obj/
+!/crates/*/src/bin/
+
+# Recorded frames and anything extracted from a game install stay local.
+/captures/
+*.rdc
+*.dxbc
+*.shpk
+*.shcd

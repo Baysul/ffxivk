@@ -1,0 +1,16 @@
+[package]
+name = "ffxivk-shader-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = "0.38"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+ffxivk-shaders = { path = "../../crates/ffxivk-shaders" }
+libloading = "0.8"
+
+[lints]
+workspace = true

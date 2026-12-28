@@ -1,0 +1,16 @@
+[package]
+name = "ffxivk-fsr-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = "0.38"
+ffxivk-upscale = { path = "../../crates/ffxivk-upscale" }
+half = "2"
+libloading = "0.8"
+
+[lints]
+workspace = true

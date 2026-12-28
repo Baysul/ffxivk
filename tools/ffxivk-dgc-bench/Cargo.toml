@@ -1,0 +1,16 @@
+[package]
+name = "ffxivk-dgc-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = "0.38"
+bytemuck = "1"
+ffxivk-gpu = { path = "../../crates/ffxivk-gpu" }
+ffxivk-shaders = { path = "../../crates/ffxivk-shaders" }
+
+[lints]
+workspace = true

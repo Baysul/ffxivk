@@ -1,0 +1,8 @@
+{
+  "Author": "Basil",
+  "Name": "ffxivk probe",
+  "Punchline": "Counts the engine's render commands.",
+  "Description": "Development tool for ffxivk. While recording, it reads the render command queue once a frame and counts what is in it. It changes nothing in the game.",
+  "ApplicableVersion": "any",
+  "Tags": ["development"]
+}

@@ -1,0 +1,16 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <AssemblyName>FfxivkProbe</AssemblyName>
+    <Version>0.1.0</Version>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <Target Name="BuildNative" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <RepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '../..'))</RepoRoot>
+      <NativeOutDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(OutDir)'))</NativeOutDir>
+    </PropertyGroup>
+    <Exec WorkingDirectory="$(RepoRoot)" Command="cargo build --release -p ffxivk-probe --target x86_64-pc-windows-gnu" />
+    <Copy SourceFiles="$(RepoRoot)target/x86_64-pc-windows-gnu/release/ffxivk_probe.dll" DestinationFolder="$(NativeOutDir)" />
+  </Target>
+</Project>
