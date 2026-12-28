@@ -120,6 +120,9 @@ impl Gpu {
                 .robust_buffer_access2(true)
                 .robust_image_access2(true)
                 .null_descriptor(true);
+            // The SPIR-V of our shaders uses it.
+            let mut floats = vk::PhysicalDeviceShaderFloatControls2Features::default()
+                .shader_float_controls2(true);
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -142,6 +145,7 @@ impl Gpu {
                 .push(&mut depth_clip)
                 .push(&mut unused)
                 .push(&mut robustness)
+                .push(&mut floats)
                 // `push` panics when the structure has a chain of its own.
                 .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;

@@ -44,7 +44,7 @@ impl Gpu {
         // SAFETY: plain Vulkan setup; every handle is used only while its parent is alive.
         unsafe {
             let entry = Entry::load()?;
-            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_4);
             let instance = entry.create_instance(
                 &vk::InstanceCreateInfo::default().application_info(&app),
                 None,
@@ -67,6 +67,9 @@ impl Gpu {
 
             let mut executables =
                 vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+            // The SPIR-V of our shaders uses it.
+            let mut floats = vk::PhysicalDeviceShaderFloatControls2Features::default()
+                .shader_float_controls2(true);
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -86,6 +89,7 @@ impl Gpu {
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extensions)
+                .push(&mut floats)
                 // `push` panics when the structure has a chain of its own.
                 .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;

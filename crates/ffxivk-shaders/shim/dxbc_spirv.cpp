@@ -53,6 +53,9 @@ extern "C" void* ffxivk_dxbc_compile(const void* dxbc, size_t size, uint32_t set
   compile.cseOptions.relocateDescriptorLoad = true;
   compile.cseOptions.resolveOverlappingLoads = true;
   compile.descriptorIndexing.optimizeDescriptorIndexing = true;
+  // As in DXVK on RADV, whose own conversions already do what D3D11 asks for.
+  compile.arithmeticOptions.lowerF32toF16 = false;
+  compile.arithmeticOptions.lowerConvertFtoI = false;
 
   auto builder = dxbc::compileShaderToLegalizedIr(dxbc, size, convert, compile);
   if (!builder)
@@ -64,6 +67,11 @@ extern "C" void* ffxivk_dxbc_compile(const void* dxbc, size_t size, uint32_t set
     ir::RoundMode::eNearestEven | ir::RoundMode::eZero;
   options.supportedDenormModesF16 = options.supportedDenormModesF32 = options.supportedDenormModesF64 =
     ir::DenormMode::eFlush | ir::DenormMode::ePreserve;
+  // As in DXVK. Otherwise the driver may act as if NaN and infinity never happened, and orders calculations in another way,
+  // so that results are rounded differently. The device needs the feature `shaderFloatControls2`.
+  options.floatControls2 = true;
+  options.supportsZeroInfNanPreserveF16 = options.supportsZeroInfNanPreserveF32 =
+    options.supportsZeroInfNanPreserveF64 = true;
 
   Mapping mapping(set);
   spirv::SpirvBuilder spirv(*builder, mapping, options);
