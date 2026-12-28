@@ -14,5 +14,12 @@ crate-type = ["cdylib"]
 bytemuck = "1"
 ffxivk-cmd-ir = { path = "../../crates/ffxivk-cmd-ir" }
 
+[target.'cfg(windows)'.dependencies]
+ffxivk-frame = { path = "../../crates/ffxivk-frame" }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"]
+
 [lints]
 workspace = true

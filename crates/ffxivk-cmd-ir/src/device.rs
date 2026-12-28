@@ -5,6 +5,7 @@ use crate::{
     command::{LIST_COUNT, MAIN_LIST},
 };
 
+pub const SIZE: usize = 0xE0AC8;
 /// `u32`: the threshold for [`drops`]. Zero when nothing is dropped.
 pub const SKIP_BELOW_KEY: usize = 0x80;
 /// `[[*CommandEntry; LIST_COUNT]; 2]`

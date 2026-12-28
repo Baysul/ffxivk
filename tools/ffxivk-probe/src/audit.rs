@@ -1,23 +1,18 @@
 //! Counts calls into D3D11 and DXGI objects by method, call site and phase of the frame.
-//!
-//! An audited object is given its own copy of its vtable whose entries lead here first. That is one pointer write per
-//! object to start and one to stop, and no code or shared table is patched. The copies are never freed, because a
-//! thread may still be on its way through one after auditing stops.
 
-use crate::methods;
+use crate::{
+    methods,
+    thunks::{self, SLOTS, THUNKS},
+};
 use std::{
-    arch::global_asm,
     ffi::c_void,
     fmt::Write,
-    sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 /// The audited objects: what the game calls, then what it wraps when ReShade is in between. The number is part of the
 /// interface to the plugin.
-const OBJECTS: [Object; 5] = [
+pub const OBJECTS: [Object; 5] = [
     Object::new("game", "context", methods::CONTEXT),
     Object::new("game", "device", methods::DEVICE),
     Object::new("game", "swap chain", methods::SWAP_CHAIN),
@@ -25,7 +20,7 @@ const OBJECTS: [Object; 5] = [
     Object::new("dalamud", "device", methods::DEVICE),
 ];
 
-struct Object {
+pub struct Object {
     layer: &'static str,
     interface: &'static str,
     methods: &'static [&'static str],
@@ -46,77 +41,10 @@ impl Object {
     }
 }
 
-/// Thunks reserved per object.
-const SLOTS: usize = 150;
-const THUNKS: usize = SLOTS * OBJECTS.len();
-/// Bytes from one thunk to the next.
-const STRIDE: usize = 16;
-
-/// Entries copied after the vtable's start. An implementation can have virtual functions of its own after the interface.
-const COPIED: usize = 256;
-/// Entries copied before the vtable's start: type information, two entries in the Itanium ABI and one in Microsoft's.
-const BEFORE: usize = 2;
-
-// Each thunk only says which one it is. `ffxivk_thunk` then keeps the argument registers, asks `record` where the call
-// was going, and jumps there with the stack as the caller left it.
-global_asm!(
-    ".p2align 4",
-    "ffxivk_thunks:",
-    ".rept {thunks}",
-    ".p2align 4",
-    "lea r11, [rip]",
-    "jmp ffxivk_thunk",
-    ".endr",
-    ".p2align 4",
-    ".seh_proc ffxivk_thunk",
-    "ffxivk_thunk:",
-    "sub rsp, 0x88",
-    ".seh_stackalloc 0x88",
-    ".seh_endprologue",
-    "mov [rsp + 0x20], rcx",
-    "mov [rsp + 0x28], rdx",
-    "mov [rsp + 0x30], r8",
-    "mov [rsp + 0x38], r9",
-    "movaps [rsp + 0x40], xmm0",
-    "movaps [rsp + 0x50], xmm1",
-    "movaps [rsp + 0x60], xmm2",
-    "movaps [rsp + 0x70], xmm3",
-    "mov rcx, r11",
-    "mov rdx, [rsp + 0x88]",
-    "call {record}",
-    "mov rcx, [rsp + 0x20]",
-    "mov rdx, [rsp + 0x28]",
-    "mov r8, [rsp + 0x30]",
-    "mov r9, [rsp + 0x38]",
-    "movaps xmm0, [rsp + 0x40]",
-    "movaps xmm1, [rsp + 0x50]",
-    "movaps xmm2, [rsp + 0x60]",
-    "movaps xmm3, [rsp + 0x70]",
-    "add rsp, 0x88",
-    "jmp rax",
-    ".seh_endproc",
-    thunks = const THUNKS,
-    record = sym record,
-);
-
-unsafe extern "C" {
-    #[link_name = "ffxivk_thunks"]
-    static THUNK_CODE: [[u8; STRIDE]; THUNKS];
-}
-
 unsafe extern "system" {
-    safe fn GetCurrentThreadId() -> u32;
-    safe fn GetCurrentProcess() -> *mut c_void;
-    fn ReadProcessMemory(
-        process: *mut c_void,
-        address: *const c_void,
-        buffer: *mut c_void,
-        size: usize,
-        read: *mut usize,
-    ) -> i32;
+    pub safe fn GetCurrentThreadId() -> u32;
 }
 
-static ORIGINALS: [AtomicUsize; THUNKS] = [const { AtomicUsize::new(0) }; THUNKS];
 static RECORDING: AtomicBool = AtomicBool::new(false);
 /// The thread inside `ProcessCommands`, or zero.
 static IN_QUEUE: AtomicU32 = AtomicU32::new(0);
@@ -172,91 +100,30 @@ fn count(thunk: usize, phase: usize, caller: usize) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Counts a call and returns the function it was meant for. `after_lea` is the address that thunk's `lea` produced.
-extern "system" fn record(after_lea: usize, caller: usize) -> usize {
-    let thunk = (after_lea - (&raw const THUNK_CODE).addr()) / STRIDE;
-    if RECORDING.load(Ordering::Relaxed) {
-        let thread = GetCurrentThreadId();
-        let phase = if IN_QUEUE.load(Ordering::Relaxed) == thread {
-            0
-        } else if RENDER_THREAD.load(Ordering::Relaxed) == thread {
-            1
-        } else {
-            2
-        };
-        count(thunk, phase, caller);
+pub fn on_call(thunk: usize, caller: usize) {
+    if !RECORDING.load(Ordering::Relaxed) {
+        return;
     }
-    ORIGINALS[thunk].load(Ordering::Acquire)
-}
-
-struct Attached {
-    /// The object's vtable pointer.
-    slot: usize,
-    original: usize,
-    copy: usize,
-}
-
-static ATTACHED: Mutex<Vec<Attached>> = Mutex::new(Vec::new());
-
-/// Reads one pointer, or `None` when the address is not readable.
-fn read(address: usize) -> Option<usize> {
-    let mut value = 0_usize;
-    // SAFETY: the target is a local of the size given, and a bad source address makes the call fail.
-    let ok = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            address as *const c_void,
-            (&raw mut value).cast(),
-            size_of::<usize>(),
-            std::ptr::null_mut(),
-        )
+    let thread = GetCurrentThreadId();
+    let phase = if IN_QUEUE.load(Ordering::Relaxed) == thread {
+        0
+    } else if RENDER_THREAD.load(Ordering::Relaxed) == thread {
+        1
+    } else {
+        2
     };
-    (ok != 0).then_some(value)
+    count(thunk, phase, caller);
 }
 
 /// Starts auditing an object. Returns whether it is audited now.
 ///
 /// # Safety
-/// `object` implements the interface that [`OBJECTS`] gives `index`, and stays alive until [`detach`].
+/// `object` implements the interface that [`OBJECTS`] gives `index`, and stays alive until [`stop`].
 pub unsafe fn attach(index: usize, object: *mut c_void) -> bool {
-    let Some(kind) = OBJECTS.get(index) else {
-        return false;
-    };
-    let slot = object.addr();
-    let mut attached = ATTACHED.lock().unwrap_or_else(PoisonError::into_inner);
-    if object.is_null() || attached.iter().any(|other| other.slot == slot) {
-        return false;
-    }
-    let Some(original) = read(slot) else {
-        return false;
-    };
-    let first = original.wrapping_sub(BEFORE * size_of::<usize>());
-    let mut copy: Vec<usize> = (0..BEFORE + COPIED)
-        .map_while(|entry| read(first.wrapping_add(entry * size_of::<usize>())))
-        .collect();
-    if copy.len() < BEFORE + kind.methods.len() {
-        return false;
-    }
-    for method in 0..kind.methods.len() {
-        let thunk = index * SLOTS + method;
-        let entry = &mut copy[BEFORE + method];
-        ORIGINALS[thunk].store(*entry, Ordering::Release);
-        *entry = (&raw const THUNK_CODE).addr() + thunk * STRIDE;
-    }
-    let copy = copy.leak()[BEFORE..].as_ptr().expose_provenance();
-    // SAFETY: a COM object starts with its aligned vtable pointer, and the caller keeps it alive.
-    let vtable = unsafe { AtomicUsize::from_ptr(object.cast()) };
-    let swapped = vtable
-        .compare_exchange(original, copy, Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok();
-    if swapped {
-        attached.push(Attached {
-            slot,
-            original,
-            copy,
-        });
-    }
-    swapped
+    OBJECTS.get(index).is_some_and(|kind| {
+        // SAFETY: the caller guarantees it.
+        unsafe { thunks::attach(index, object, kind.methods.len()) }
+    })
 }
 
 pub fn start() {
@@ -268,28 +135,10 @@ pub fn start() {
     RECORDING.store(true, Ordering::Relaxed);
 }
 
-/// Stops counting and puts every vtable pointer back. Returns how many had been changed by someone else meanwhile and
-/// were left alone, which is safe because the copies stay valid.
-pub fn detach() -> usize {
+/// Stops counting. Returns how many of the objects someone else had changed meanwhile.
+pub fn stop() -> usize {
     RECORDING.store(false, Ordering::Relaxed);
-    let mut attached = ATTACHED.lock().unwrap_or_else(PoisonError::into_inner);
-    attached
-        .drain(..)
-        .filter(|object| {
-            // SAFETY: the caller of `attach` keeps the object alive until now.
-            let vtable = unsafe {
-                AtomicUsize::from_ptr(std::ptr::with_exposed_provenance_mut(object.slot))
-            };
-            vtable
-                .compare_exchange(
-                    object.copy,
-                    object.original,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        })
-        .count()
+    thunks::detach(0..OBJECTS.len())
 }
 
 pub fn enter_queue() {

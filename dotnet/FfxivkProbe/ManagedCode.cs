@@ -28,9 +28,9 @@ internal static unsafe class ManagedCode
         {
             var first = record - (nuint)(index * FunctionRecordSize);
             var header = first - FunctionRecordsOffset;
-            if (Read<uint>(first) is not { } start || Read<nuint>(codeBase + start - 8) != header)
+            if (Memory.Read<uint>(first) is not { } start || Memory.Read<nuint>(codeBase + start - 8) != header)
                 continue;
-            if (Read<nint>(header + MethodDescOffset) is not { } method || Read<ushort>((nuint)method + MethodFlagsOffset) is not { } flags)
+            if (Memory.Read<nint>(header + MethodDescOffset) is not { } method || Memory.Read<ushort>((nuint)method + MethodFlagsOffset) is not { } flags)
                 return null;
             return (flags & MethodKindMask) == DynamicMethod ? ".NET stub or generated method" : Describe(method);
         }
@@ -53,12 +53,5 @@ internal static unsafe class ManagedCode
         }
     }
 
-    private static T? Read<T>(nuint address) where T : unmanaged
-    {
-        T value;
-        return ReadProcessMemory(-1, address, &value, (nuint)sizeof(T), null) ? value : null;
-    }
-
     [DllImport("kernel32")] private static extern nuint RtlLookupFunctionEntry(ulong address, out nuint codeBase, nint history);
-    [DllImport("kernel32")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ReadProcessMemory(nint process, nuint address, void* buffer, nuint size, nuint* read);
 }

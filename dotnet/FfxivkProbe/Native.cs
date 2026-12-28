@@ -10,7 +10,7 @@ namespace FfxivkProbe;
 internal static unsafe class Native
 {
     private const string Dll = "ffxivk_probe";
-    private const uint ExpectedVersion = 2;
+    private const uint ExpectedVersion = 3;
 
     private static nint library;
 
@@ -35,12 +35,36 @@ internal static unsafe class Native
         Marshal.PrelinkAll(typeof(Native));
     }
 
-    public static string Report()
+    /// <summary>Which frame to record and where. See the structure of the same name in tools/ffxivk-probe/src/lib.rs.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CaptureRequest
     {
-        // The hook and the audit are off by now, so the length cannot change between the two calls.
-        var buffer = new byte[Report(null, 0)];
+        public byte* Directory;
+        public nuint DirectoryLength;
+        public byte* GameVersion;
+        public nuint GameVersionLength;
+        public byte* Modules;
+        public nuint ModulesLength;
+        public ulong ModuleBase;
+        public ulong GameDevice;
+        public ulong ImmediateContext;
+        public ulong Entries;
+        public ulong EntryCount;
+        public void* D3DContext;
+    }
+
+    private delegate nuint Copy(byte* buffer, nuint capacity);
+
+    public static string Report() => Text(Report);
+
+    public static string CaptureReport() => Text(CaptureReport);
+
+    private static string Text(Copy copy)
+    {
+        // Nothing is being recorded by now, so the length cannot change between the two calls.
+        var buffer = new byte[copy(null, 0)];
         fixed (byte* pointer = buffer)
-            Report(pointer, (nuint)buffer.Length);
+            copy(pointer, (nuint)buffer.Length);
         return Encoding.UTF8.GetString(buffer);
     }
 
@@ -51,4 +75,7 @@ internal static unsafe class Native
     [DllImport(Dll, EntryPoint = "ffxivk_probe_attach")] public static extern byte Attach(uint index, nint target);
     [DllImport(Dll, EntryPoint = "ffxivk_probe_detach")] public static extern uint Detach();
     [DllImport(Dll, EntryPoint = "ffxivk_probe_reset")] public static extern void Reset();
+    [DllImport(Dll, EntryPoint = "ffxivk_probe_capture_begin")] public static extern byte CaptureBegin(CaptureRequest* request);
+    [DllImport(Dll, EntryPoint = "ffxivk_probe_capture_end")] public static extern void CaptureEnd();
+    [DllImport(Dll, EntryPoint = "ffxivk_probe_capture_report")] private static extern nuint CaptureReport(byte* buffer, nuint capacity);
 }

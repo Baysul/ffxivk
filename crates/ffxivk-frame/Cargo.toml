@@ -1,0 +1,18 @@
+[package]
+name = "ffxivk-frame"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+ffxivk-cmd-ir = { path = "../ffxivk-cmd-ir" }
+memmap2 = "0.9"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+
+[lints]
+workspace = true

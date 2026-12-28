@@ -5,6 +5,7 @@
 
 pub mod command;
 pub mod device;
+pub mod object;
 pub mod state;
 
 pub use command::{CommandEntry, CommandType};

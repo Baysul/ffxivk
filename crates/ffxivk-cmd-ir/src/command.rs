@@ -104,6 +104,62 @@ layout!(SetTarget, size 0x40, {
     target_slice @ 0x3C, depth_slice @ 0x3E,
 });
 
+/// Left, top, right, bottom, in pixels.
+pub type Rectangle = [i32; 4];
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct Viewport {
+    pub tag: i32,
+    pub region: Rectangle,
+    pub nearest: f32,
+    pub farthest: f32,
+}
+
+layout!(Viewport, size 0x1C, { region @ 0x04, nearest @ 0x14, farthest @ 0x18 });
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MultiViewport {
+    pub tag: i32,
+    pub regions: [Rectangle; 5],
+    pub nearest: [f32; 5],
+    pub farthest: [f32; 5],
+    pub count: u32,
+}
+
+layout!(MultiViewport, size 0x80, { regions @ 0x04, nearest @ 0x54, farthest @ 0x68, count @ 0x7C });
+
+/// The engine cuts the region off at the edges of the first render target.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ScissorRect {
+    pub tag: i32,
+    pub region: Rectangle,
+}
+
+layout!(ScissorRect, size 0x14, { region @ 0x04 });
+
+/// Clears the bound render targets. It becomes a draw when there is a region or `stencil_mask` is not 0xFF.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct Clear {
+    pub tag: i32,
+    /// Bit 0 clears color, bit 1 depth and bit 2 stencil.
+    pub flags: u32,
+    pub color: [f32; 4],
+    pub depth: f32,
+    pub stencil: u8,
+    pub stencil_mask: u8,
+    pub _pad_1e: [u8; 2],
+    /// Null, or a [`Rectangle`].
+    pub region: Address,
+}
+
+layout!(Clear, size 0x28, {
+    flags @ 0x04, color @ 0x08, depth @ 0x18, stencil @ 0x1C, stencil_mask @ 0x1D, region @ 0x20,
+});
+
 /// Non-indexed draw. Skipped by the engine unless both shaders are set, like the indexed ones.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -214,6 +270,20 @@ layout!(CopySubresourceRegion, size 0x50, {
     source @ 0x20, source_subresource @ 0x28, has_source_box @ 0x30, source_box @ 0x38,
     shader_path_48 @ 0x48,
 });
+
+/// Copies with a shader. Most fields are not known yet.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct CopyTexture {
+    pub tag: i32,
+    pub _pad_04: u32,
+    pub destination: Address,
+    pub _unknown_10: [u64; 2],
+    pub source: Address,
+    pub _unknown_28: [u64; 10],
+}
+
+layout!(CopyTexture, size 0x78, { destination @ 0x08, source @ 0x20 });
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
