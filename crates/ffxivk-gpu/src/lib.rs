@@ -1,5 +1,6 @@
 //! The Vulkan side of the backend. It knows nothing of the game's engine.
 
+pub mod depth_copy;
 pub mod descriptor_heap;
 pub mod format;
 pub mod generated_commands;

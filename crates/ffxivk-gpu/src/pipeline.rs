@@ -67,7 +67,7 @@ pub struct Shader {
     pub interface: Interface,
 }
 
-/// State that is compiled into a pipeline. All else is dynamic; see [`DYNAMIC_STATE`].
+/// State that is compiled into a pipeline. All else is dynamic; see [`dynamic_state`].
 pub struct Graphics<'a> {
     pub shaders: &'a [&'a Shader],
     pub bindings: &'a [vk::VertexInputBindingDescription],
@@ -83,12 +83,12 @@ pub struct Graphics<'a> {
     pub stencil: vk::Format,
 }
 
-pub const DYNAMIC_STATE: [vk::DynamicState; 15] = [
+const DYNAMIC_STATE: [vk::DynamicState; 15] = [
+    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
     vk::DynamicState::CULL_MODE,
     vk::DynamicState::FRONT_FACE,
-    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
     vk::DynamicState::DEPTH_TEST_ENABLE,
     vk::DynamicState::DEPTH_WRITE_ENABLE,
     vk::DynamicState::DEPTH_COMPARE_OP,
@@ -100,6 +100,15 @@ pub const DYNAMIC_STATE: [vk::DynamicState; 15] = [
     vk::DynamicState::STENCIL_WRITE_MASK,
     vk::DynamicState::STENCIL_REFERENCE,
 ];
+
+/// What has to be set before a draw. A pipeline that reads no vertex buffers does not wait for their strides.
+pub const fn dynamic_state(has_bindings: bool) -> &'static [vk::DynamicState] {
+    if has_bindings {
+        &DYNAMIC_STATE
+    } else {
+        DYNAMIC_STATE.split_at(1).1
+    }
+}
 
 impl Layout {
     /// Gives every register that the shaders read a word of push data. `strides` are those of the heaps.
@@ -205,7 +214,8 @@ pub fn graphics(gpu: &Gpu, layout: &Layout, state: &Graphics<'_>) -> Result<vk::
         .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default();
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(state.blend);
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC_STATE);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(dynamic_state(!state.bindings.is_empty()));
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(state.colors)
         .depth_attachment_format(state.depth)

@@ -81,6 +81,7 @@ impl Recorder<'_> {
                         self.gpu.device().cmd_end_rendering(self.commands);
                     }
                     Step::Copy { from, to, region } => self.copy(*from, *to, region.as_ref())?,
+                    Step::CopyDepth(copy) => self.objects.depth_copier.record(self.commands, copy),
                 }
             }
         }

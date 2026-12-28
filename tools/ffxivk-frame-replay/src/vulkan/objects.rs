@@ -8,6 +8,7 @@ use ffxivk_frame::{
     recording::Recording,
 };
 use ffxivk_gpu::{
+    depth_copy::{DepthCopier, DepthCopy},
     format,
     gpu::{Gpu, LAYOUT, Memory},
     heap::Heaps,
@@ -27,6 +28,9 @@ const BIND_DEPTH_STENCIL: u32 = 0x40;
 /// The alpha of such a target would have to count as 1 when it is blended with.
 const B8G8R8X8: u32 = 88;
 const BIND_UNORDERED_ACCESS: u32 = 0x80;
+/// The DXGI formats of views of the two parts of a texture with 24-bit depth.
+const DEPTH_PART: u32 = 46;
+const STENCIL_PART: u32 = 47;
 const MISC_TEXTURE_CUBE: u32 = 0x04;
 
 pub struct Texture {
@@ -34,6 +38,8 @@ pub struct Texture {
     pub shape: Shape,
     format: vk::Format,
     is_depth: bool,
+    /// For 24-bit depth that the game cannot draw to: where rounded copies go.
+    copy_target: Option<vk::ImageView>,
 }
 
 pub struct Buffer {
@@ -75,6 +81,9 @@ pub enum Origin {
 
 pub struct Objects<'gpu> {
     gpu: &'gpu Gpu,
+    /// See [`super::Options`].
+    like_dxvk: bool,
+    pub depth_copier: DepthCopier<'gpu>,
     /// Every slice that buffers have been in.
     pub placed: Vec<(Origin, Slice)>,
     pub heaps: Heaps<'gpu>,
@@ -108,11 +117,14 @@ pub fn check_size(contents: &[u8], size: u32) -> Result<()> {
 }
 
 impl<'gpu> Objects<'gpu> {
-    pub fn new(gpu: &'gpu Gpu, recording: &Recording) -> Result<Self> {
+    pub fn new(gpu: &'gpu Gpu, recording: &Recording, like_dxvk: bool) -> Result<Self> {
+        let heaps = Heaps::new(gpu)?;
         let mut objects = Self {
             gpu,
+            like_dxvk,
+            depth_copier: DepthCopier::new(gpu, heaps.strides())?,
             placed: Vec::new(),
-            heaps: Heaps::new(gpu)?,
+            heaps,
             textures: HashMap::new(),
             buffers: HashMap::new(),
             attachments: HashMap::new(),
@@ -234,6 +246,17 @@ impl<'gpu> Objects<'gpu> {
                 usage |= wanted;
             }
         }
+        let is_copy_target = format == format::DEPTH_STENCIL && !is_depth && !self.like_dxvk;
+        if is_copy_target {
+            if kind != vk::ImageType::TYPE_2D || shape.parts() != 1 {
+                return Err("24-bit depth in an unusual kind of texture".into());
+            }
+            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        }
+        // Rounded copies read the texture that they come from in a shader.
+        if format == format::DEPTH_STENCIL {
+            usage |= vk::ImageUsageFlags::SAMPLED;
+        }
         let flags = if misc & MISC_TEXTURE_CUBE != 0 {
             vk::ImageCreateFlags::CUBE_COMPATIBLE
         } else {
@@ -254,16 +277,70 @@ impl<'gpu> Objects<'gpu> {
                 .samples(vk::SampleCountFlagBits::TYPE_1)
                 .usage(usage),
         )?;
-        self.textures.insert(
-            object.address,
-            Texture {
-                image,
-                shape,
-                format,
-                is_depth,
-            },
-        );
+        let mut texture = Texture {
+            image,
+            shape,
+            format,
+            is_depth,
+            copy_target: None,
+        };
+        if is_copy_target {
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: texture.aspects(),
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            // SAFETY: the image is alive.
+            texture.copy_target =
+                Some(unsafe { self.gpu.device().create_image_view(&info, None) }?);
+        }
+        self.textures.insert(object.address, texture);
         Ok(())
+    }
+
+    /// The rounded copy that takes the place of a plain one if `to` holds 24-bit depth and the game cannot draw to it.
+    /// Nothing can be tested against such a texture. What it holds could still get back into a depth target: by a copy,
+    /// which is an error here, or by a shader that reads it and writes depth, which nothing notices.
+    pub fn depth_copy(&mut self, from: u64, to: u64) -> Result<Option<DepthCopy>> {
+        let texture = |address| {
+            let texture = self.textures.get(&address);
+            texture.ok_or("only textures are copied so far")
+        };
+        let (source, target) = (texture(from)?, texture(to)?);
+        let Some(view) = target.copy_target else {
+            if source.copy_target.is_some() {
+                return Err("a copy of rounded depth to where it could be tested against".into());
+            }
+            return Ok(None);
+        };
+        let Shape::Texture {
+            size: [width, height, _],
+            ..
+        } = target.shape
+        else {
+            return Err("not a texture".into());
+        };
+        if source.shape != target.shape || from == to {
+            return Err("a copy between depth textures that do not match".into());
+        }
+        let mut part = |dxgi| {
+            let (kind, range) = (vk::DescriptorType::SAMPLED_IMAGE, [0, 1, 0, 1]);
+            match self.image_view(from, dxgi, vk::ImageViewType::TYPE_2D, range, kind)? {
+                View::Image(index, ..) => Ok::<_, Box<dyn std::error::Error>>(index),
+                View::Buffer(..) => Err("a buffer instead of depth".into()),
+            }
+        };
+        Ok(Some(DepthCopy {
+            from: [part(DEPTH_PART)?, part(STENCIL_PART)?],
+            to: view,
+            extent: vk::Extent2D { width, height },
+        }))
     }
 
     fn image_view(
@@ -571,7 +648,7 @@ impl<'gpu> Objects<'gpu> {
             let texture = self.textures.get(address).ok_or("a resource is missing")?;
             let mut data = texture.to_vulkan(data);
             if let Some(held) = held.get(address) {
-                texture.keep_depth(&mut data, held);
+                texture.keep_depth(&mut data, held, self.like_dxvk);
             }
             let slice = self.staging.take(data.len() as u64, BUFFER_ALIGNMENT)?;
             // SAFETY: as above.
@@ -600,7 +677,7 @@ impl<'gpu> Objects<'gpu> {
         let mut contents = self.read_as_held(addresses)?;
         for (address, data) in &mut contents {
             if let Some(texture) = self.textures.get(address) {
-                *data = texture.to_d3d11(data);
+                *data = texture.to_d3d11(data, self.like_dxvk);
             }
         }
         Ok(contents)
@@ -665,9 +742,14 @@ impl<'gpu> Objects<'gpu> {
 
 impl Drop for Objects<'_> {
     fn drop(&mut self) {
-        for attachment in self.attachments.values() {
+        let attachments = self.attachments.values().map(|attachment| attachment.view);
+        let copies = self
+            .textures
+            .values()
+            .filter_map(|texture| texture.copy_target);
+        for view in attachments.chain(copies) {
             // SAFETY: `Gpu::run` waits for the GPU, so nothing uses the view any more.
-            unsafe { self.gpu.device().destroy_image_view(attachment.view, None) };
+            unsafe { self.gpu.device().destroy_image_view(view, None) };
         }
     }
 }
@@ -788,11 +870,7 @@ impl Texture {
 
     /// Puts the depths of `held` into `data` where both are the same in 24 bits, or one step apart from rounding. Both are
     /// in the form that [`Self::copies`] describes.
-    fn keep_depth(&self, data: &mut [u8], held: &[u8]) {
-        /// Exact for what [`Texture::to_vulkan`] made out of 24 bits.
-        fn nearest(depth: [u8; 4]) -> u32 {
-            (f32::from_le_bytes(depth) * Texture::FARTHEST).round() as u32
-        }
+    fn keep_depth(&self, data: &mut [u8], held: &[u8], like_dxvk: bool) {
         let mut start = 0;
         for (_, extent, _) in self.parts() {
             let texels = (extent.width * extent.height) as usize;
@@ -801,21 +879,26 @@ impl Texture {
             let (data, _) = data[depths.clone()].as_chunks_mut();
             let (held, _) = held[depths].as_chunks();
             for (depth, held) in data.iter_mut().zip(held) {
-                if nearest(*depth).abs_diff(Self::cut_off(*held)) <= 1 {
+                if Self::code(*depth, false).abs_diff(Self::code(*held, like_dxvk)) <= 1 {
                     *depth = *held;
                 }
             }
         }
     }
 
-    /// The 24 bits of a depth, without the rest. D3D11 would round to the nearest, but it is DXVK that made the reference
-    /// to compare with. It holds the same 32-bit depth on this driver, and cuts it off when it is read.
-    fn cut_off(depth: [u8; 4]) -> u32 {
-        (f32::from_le_bytes(depth) * Self::FARTHEST) as u32
+    /// The 24 bits of a depth. D3D11 rounds to the nearest (3.2.3.6 in the specification), and DXVK cuts the rest off when
+    /// the depth has 32 bits.
+    fn code(depth: [u8; 4], like_dxvk: bool) -> u32 {
+        let depth = f32::from_le_bytes(depth).clamp(0.0, 1.0);
+        if like_dxvk {
+            (depth * Self::FARTHEST) as u32
+        } else {
+            (f64::from(depth) * f64::from(Self::FARTHEST)).round() as u32
+        }
     }
 
     /// The reverse of [`Self::to_vulkan`].
-    fn to_d3d11(&self, data: &[u8]) -> Vec<u8> {
+    fn to_d3d11(&self, data: &[u8], like_dxvk: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(data.len());
         let mut rest = data;
         let mut take = |bytes: usize| {
@@ -829,7 +912,7 @@ impl Texture {
                 let depths = take(texels * DEPTH_BYTES as usize).as_chunks().0;
                 let stencils = take(texels);
                 out.extend(depths.iter().zip(stencils).flat_map(|(depth, stencil)| {
-                    (Self::cut_off(*depth) | u32::from(*stencil) << 24).to_le_bytes()
+                    (Self::code(*depth, like_dxvk) | u32::from(*stencil) << 24).to_le_bytes()
                 }));
             } else {
                 out.extend_from_slice(take(bytes as usize));

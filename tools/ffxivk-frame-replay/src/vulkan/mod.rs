@@ -31,6 +31,9 @@ pub struct Options {
     /// Passes start from what the ones before them drew. Otherwise they start from the reference, so that a mistake shows
     /// only in the pass that makes it.
     chained: bool,
+    /// Copies of 24-bit depth keep the 32 bits that the GPU has, and what is read back is cut off instead of rounded. DXVK
+    /// does both on RADV, and D3D11 asks for neither. This is for comparing with DXVK to the last bit.
+    like_dxvk: bool,
     /// The passes to run. What the ones before them wrote comes from the reference.
     passes: Range<usize>,
     /// The draws to run of each pass, by number in the pass. With some left out, nothing is compared.
@@ -45,6 +48,7 @@ impl Options {
         let mut parsed = Self {
             real_gpu: false,
             chained: false,
+            like_dxvk: false,
             passes: Self::ALL,
             draws: Self::ALL,
         };
@@ -56,6 +60,7 @@ impl Options {
             match option.split_once('=') {
                 None if option == "real-gpu" => parsed.real_gpu = true,
                 None if option == "chained" => parsed.chained = true,
+                None if option == "like-dxvk" => parsed.like_dxvk = true,
                 Some(("passes", text)) => parsed.passes = range(text)?,
                 Some(("draws", text)) => parsed.draws = range(text)?,
                 _ => return None,
@@ -82,7 +87,7 @@ pub fn run(
     let compiler = DxbcSpirv::load(compiler)?;
     let pairing = pairing::pair(recording)?;
     let passes = passes(recording);
-    let mut objects = Objects::new(&gpu, recording)?;
+    let mut objects = Objects::new(&gpu, recording, options.like_dxvk)?;
     println!("resources ready after {:.1?}", start.elapsed());
     let prepared = prepare::prepare(&gpu, &mut objects, recording, &pairing, &passes, &compiler)?;
     println!(

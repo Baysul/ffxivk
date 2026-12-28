@@ -14,6 +14,7 @@ use ffxivk_frame::{
     recording::Recording,
 };
 use ffxivk_gpu::{
+    depth_copy::DepthCopy,
     format,
     gpu::Gpu,
     memory::Slice,
@@ -120,6 +121,8 @@ pub enum Step {
         /// `None` copies everything.
         region: Option<CopyRegion>,
     },
+    /// Copies 24-bit depth for shaders to read, and rounds it.
+    CopyDepth(DepthCopy),
 }
 
 pub struct CopyRegion {
@@ -128,6 +131,16 @@ pub struct CopyRegion {
     pub at: [u32; 3],
     /// Left, top, front, right, bottom, back.
     pub from: Option<[u32; 6]>,
+}
+
+impl CopyRegion {
+    /// Whether it is the whole first part of a texture.
+    const fn is_first_part(&self) -> bool {
+        self.from_part == 0
+            && self.to_part == 0
+            && matches!(self.at, [0, 0, 0])
+            && self.from.is_none()
+    }
 }
 
 #[derive(Default)]
@@ -554,11 +567,7 @@ impl Preparation<'_, '_> {
             Call::CopyResource {
                 destination,
                 source,
-            } => self.step(Step::Copy {
-                from: *source,
-                to: *destination,
-                region: None,
-            }),
+            } => self.copy(*source, *destination, None)?,
             Call::CopyRegion {
                 destination,
                 destination_part,
@@ -566,16 +575,15 @@ impl Preparation<'_, '_> {
                 source,
                 source_part,
                 region,
-            } => self.step(Step::Copy {
-                from: *source,
-                to: *destination,
-                region: Some(CopyRegion {
+            } => {
+                let region = CopyRegion {
                     from_part: *source_part,
                     to_part: *destination_part,
                     at: *at,
                     from: *region,
-                }),
-            }),
+                };
+                self.copy(*source, *destination, Some(region))?;
+            }
             Call::Update {
                 resource,
                 region: None,
@@ -589,6 +597,20 @@ impl Preparation<'_, '_> {
                 return Err("no recorded frame has needed this so far".into());
             }
         }
+        Ok(())
+    }
+
+    /// `region` is `None` to copy everything.
+    fn copy(&mut self, from: u64, to: u64, region: Option<CopyRegion>) -> Result<()> {
+        let step = match self.objects.depth_copy(from, to)? {
+            None => Step::Copy { from, to, region },
+            Some(copy) if region.is_none_or(|region| region.is_first_part()) => {
+                Step::CopyDepth(copy)
+            }
+            // D3D11 only copies depth as a whole, and these textures have one part.
+            Some(_) => return Err("a copy of a part of a depth texture".into()),
+        };
+        self.step(step);
         Ok(())
     }
 
@@ -888,6 +910,9 @@ fn make_pipeline(
     };
     let outputs = interface(vk::ShaderStageFlagBits::FRAGMENT)
         .map_or(&[][..], |interface| &interface.outputs);
+    if state::covers_by_alpha(blend_state) {
+        return Err("alpha to coverage".into());
+    }
     let blend: Vec<_> = (0..colors.len().min(TARGETS))
         .map(|target| {
             let mut blend = state::blend(blend_state, target)?;

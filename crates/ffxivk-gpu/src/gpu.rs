@@ -8,13 +8,14 @@ pub type HeapProperties = vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'static>
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
-const EXTENSIONS: [&CStr; 6] = [
+const EXTENSIONS: [&CStr; 7] = [
     khr::maintenance5::NAME,
     ext::descriptor_heap::NAME,
     ext::depth_bias_control::NAME,
     ext::depth_clip_enable::NAME,
     ext::dynamic_rendering_unused_attachments::NAME,
     ext::robustness2::NAME,
+    ext::shader_stencil_export::NAME,
 ];
 
 /// The one layout that images are in for as long as they exist. It allows every use, so nobody has to keep track.

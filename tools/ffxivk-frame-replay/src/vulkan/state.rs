@@ -4,6 +4,11 @@
 use crate::Result;
 use ash::vk;
 
+/// Whether a `D3D11_BLEND_DESC` turns alpha into coverage. That also changes draws without a colour target.
+pub fn covers_by_alpha(blend: Option<&[u32]>) -> bool {
+    blend.is_some_and(|words| words[0] != 0)
+}
+
 /// `D3D11_BLEND_DESC`, or null.
 pub fn blend(
     words: Option<&[u32]>,
@@ -14,9 +19,6 @@ pub fn blend(
         return Ok(vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA));
     };
-    if words[0] != 0 {
-        return Err("alpha to coverage".into());
-    }
     let independent = words[1] != 0;
     let at = 2 + if independent { target * TARGET } else { 0 };
     let [
