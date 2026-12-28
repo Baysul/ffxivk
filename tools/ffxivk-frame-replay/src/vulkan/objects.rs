@@ -408,7 +408,7 @@ impl<'gpu> Objects<'gpu> {
             });
         Ok(Attachment {
             // SAFETY: the image is alive.
-            view: unsafe { self.gpu.device.create_image_view(&info, None) }?,
+            view: unsafe { self.gpu.device().create_image_view(&info, None) }?,
             format: view.format,
             dxgi: words[0],
             extent: vk::Extent2D { width, height },
@@ -465,7 +465,8 @@ impl<'gpu> Objects<'gpu> {
         if let Some(index) = self.ranges.get(&(range, kind)) {
             return Ok(*index);
         }
-        let index = self.heaps.buffer(range, kind)?;
+        // SAFETY: the callers take the range from a slice of `uploads`, which lives as long as the heaps.
+        let index = unsafe { self.heaps.buffer(range, kind) }?;
         self.ranges.insert((range, kind), index);
         Ok(index)
     }
@@ -498,7 +499,7 @@ impl<'gpu> Objects<'gpu> {
         self.gpu.run(|commands| {
             let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
             // SAFETY: the images are new, and nothing uses them yet.
-            unsafe { self.gpu.device.cmd_pipeline_barrier2(commands, &info) };
+            unsafe { self.gpu.device().cmd_pipeline_barrier2(commands, &info) };
             Ok(())
         })?;
 
@@ -536,6 +537,7 @@ impl<'gpu> Objects<'gpu> {
         let mut copies = Vec::new();
         for (address, data) in contents {
             if let Some(buffer) = self.buffers.get(address) {
+                check_size(data, buffer.size)?;
                 // SAFETY: the GPU has nothing to do now.
                 unsafe { buffer.slice.write(data) };
                 continue;
@@ -558,7 +560,7 @@ impl<'gpu> Objects<'gpu> {
                     .dst_image_layout(LAYOUT)
                     .regions(regions);
                 // SAFETY: the slice holds the data for every region.
-                unsafe { self.gpu.device.cmd_copy_buffer_to_image2(commands, &info) };
+                unsafe { self.gpu.device().cmd_copy_buffer_to_image2(commands, &info) };
             }
             Ok(())
         })
@@ -581,7 +583,7 @@ impl<'gpu> Objects<'gpu> {
                 copies.push((address, slice, Some(texture)));
             }
         }
-        let device = &self.gpu.device;
+        let device = &self.gpu.device();
         self.gpu.run(|commands| {
             // SAFETY: each slice has room for its resource.
             unsafe {
@@ -624,7 +626,7 @@ impl Drop for Objects<'_> {
     fn drop(&mut self) {
         for attachment in self.attachments.values() {
             // SAFETY: `Gpu::run` waits for the GPU, so nothing uses the view any more.
-            unsafe { self.gpu.device.destroy_image_view(attachment.view, None) };
+            unsafe { self.gpu.device().destroy_image_view(attachment.view, None) };
         }
     }
 }

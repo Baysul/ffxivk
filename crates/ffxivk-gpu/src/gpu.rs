@@ -29,15 +29,16 @@ pub enum Memory {
     Device,
 }
 
+/// The handles belong together and the sizes to the device, so others can read but not replace them.
 pub struct Gpu {
     _entry: Entry,
     instance: Instance,
-    pub device: Device,
-    pub heaps: descriptor_heap::Device,
-    pub heap_properties: HeapProperties,
-    pub depth_bias: ext::depth_bias_control::Device,
-    pub maintenance5: khr::maintenance5::Device,
-    pub queue: vk::Queue,
+    device: Device,
+    heaps: descriptor_heap::Device,
+    heap_properties: HeapProperties,
+    depth_bias: ext::depth_bias_control::Device,
+    maintenance5: khr::maintenance5::Device,
+    queue: vk::Queue,
     memory: vk::PhysicalDeviceMemoryProperties,
     pool: vk::CommandPool,
     fence: vk::Fence,
@@ -45,6 +46,26 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn heaps(&self) -> &descriptor_heap::Device {
+        &self.heaps
+    }
+
+    pub fn heap_properties(&self) -> &HeapProperties {
+        &self.heap_properties
+    }
+
+    pub fn depth_bias(&self) -> &ext::depth_bias_control::Device {
+        &self.depth_bias
+    }
+
+    pub fn maintenance5(&self) -> &khr::maintenance5::Device {
+        &self.maintenance5
+    }
+
     /// `DISCRETE_GPU` is the real one, which also runs the desktop: a shader that reads a bad address there can take the
     /// whole session down. `CPU` is the software renderer, where the same mistake only ends this process. There is no
     /// fallback from one to the other.

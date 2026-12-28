@@ -74,8 +74,8 @@ impl Device {
     /// Writes the descriptor of an image to `target`.
     ///
     /// # Safety
-    /// `kind` is a sampled or a storage image, the view's image is alive and allows that use, and `target` has room for
-    /// the device's image descriptors, which the driver does not check.
+    /// `kind` is a sampled or a storage image. The view's image is alive, allows that use, and has a single plane.
+    /// `target` has room for the device's image descriptors, which the driver does not check.
     pub unsafe fn write_image(
         &self,
         view: &vk::ImageViewCreateInfo<'_>,
@@ -94,8 +94,9 @@ impl Device {
     /// Writes the descriptor of a buffer to `target`.
     ///
     /// # Safety
-    /// `kind` is a uniform or a storage buffer, and `target` has room for the device's buffer descriptors, which the
-    /// driver does not check.
+    /// `kind` is a uniform or a storage buffer. The range is not empty, is inside a buffer that allows that use, starts at
+    /// a multiple of the alignment for it, and stays alive for as long as shaders use the descriptor. `target` has room
+    /// for the device's buffer descriptors, which the driver does not check.
     pub unsafe fn write_buffer(
         &self,
         range: vk::DeviceAddressRangeEXT,
@@ -112,8 +113,9 @@ impl Device {
     /// Writes a descriptor that shows nothing.
     ///
     /// # Safety
-    /// The device has the feature `nullDescriptor`. `kind` belongs in the resource heap, and `target` has room for the
-    /// device's descriptors of that kind, which the driver does not check.
+    /// The device has the feature `nullDescriptor`. `kind` is a sampled or a storage image, or a uniform or a storage
+    /// buffer with or without texels. `target` has room for the device's descriptors of that kind, which the driver does
+    /// not check.
     pub unsafe fn write_empty(&self, kind: vk::DescriptorType, target: &mut [u8]) -> VkResult<()> {
         let data = vk::ResourceDescriptorDataEXT { p_image: null() };
         // SAFETY: null is allowed with that feature, and the caller guarantees the rest.

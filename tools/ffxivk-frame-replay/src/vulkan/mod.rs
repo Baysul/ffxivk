@@ -121,7 +121,7 @@ pub fn run(
     let result = run_passes(&gpu, &mut objects, &prepared, &passes, options, expected);
     for pipeline in prepared.pipelines {
         // SAFETY: `Gpu::run` waits for the GPU, even when it fails.
-        unsafe { gpu.device.destroy_pipeline(pipeline, None) };
+        unsafe { gpu.device().destroy_pipeline(pipeline, None) };
     }
     println!("done after {:.1?}", start.elapsed());
     result

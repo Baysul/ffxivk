@@ -130,14 +130,14 @@ impl<'gpu> Buffers<'gpu> {
         for block in self.blocks.drain(..) {
             // SAFETY: the GPU is done with the memory; see `reset` and `drop`.
             unsafe {
-                self.gpu.device.destroy_buffer(block.buffer, None);
-                self.gpu.device.free_memory(block.memory, None);
+                self.gpu.device().destroy_buffer(block.buffer, None);
+                self.gpu.device().free_memory(block.memory, None);
             }
         }
     }
 
     fn add_block(&mut self, size: vk::DeviceSize) -> Result<()> {
-        let device = &self.gpu.device;
+        let device = &self.gpu.device();
         let mut usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(self.usage);
         // SAFETY: the buffer and its memory belong together, and the size is that of the buffer.
         unsafe {
@@ -204,7 +204,7 @@ impl<'gpu> Images<'gpu> {
     }
 
     pub fn create(&mut self, info: &vk::ImageCreateInfo<'_>) -> Result<vk::Image> {
-        let device = &self.gpu.device;
+        let device = &self.gpu.device();
         // SAFETY: the image gets memory of the size and alignment that it asks for, which nothing else has.
         unsafe {
             let image = device.create_image(info, None)?;
@@ -237,10 +237,10 @@ impl Drop for Images<'_> {
         // SAFETY: the owner waits for the GPU before it lets go of the images.
         unsafe {
             for image in &self.images {
-                self.gpu.device.destroy_image(*image, None);
+                self.gpu.device().destroy_image(*image, None);
             }
             for block in &self.blocks {
-                self.gpu.device.free_memory(*block, None);
+                self.gpu.device().free_memory(*block, None);
             }
         }
     }

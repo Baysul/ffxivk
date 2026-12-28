@@ -153,6 +153,8 @@ pub fn reflect(module: &[u32]) -> Result<Interface> {
                         .filter_map(|value| loads.get(value).copied()),
                 );
             }
+            // A group would hide decorations from the next arm. No compiler that we use makes them.
+            (73..=75, _) => return Err("grouped decorations".into()),
             (71, [id, decoration, value @ ..]) => {
                 decorations.insert(
                     (*id, *decoration),

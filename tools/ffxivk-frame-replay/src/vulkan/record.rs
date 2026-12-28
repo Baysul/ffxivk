@@ -53,7 +53,7 @@ impl Recorder<'_> {
                             }
                             done += 1;
                         }
-                        self.gpu.device.cmd_end_rendering(self.commands);
+                        self.gpu.device().cmd_end_rendering(self.commands);
                     }
                     Step::Dispatch {
                         pipeline,
@@ -67,7 +67,7 @@ impl Recorder<'_> {
                             color: vk::ClearColorValue { float32: *color },
                         };
                         self.begin(&[Some(*target)], None, Some((value, [true, false])));
-                        self.gpu.device.cmd_end_rendering(self.commands);
+                        self.gpu.device().cmd_end_rendering(self.commands);
                     }
                     Step::ClearDepth(target, depth, stencil) => {
                         let value = vk::ClearValue {
@@ -78,7 +78,7 @@ impl Recorder<'_> {
                         };
                         let clears = [depth.is_some(), stencil.is_some()];
                         self.begin(&[], Some(target), Some((value, clears)));
-                        self.gpu.device.cmd_end_rendering(self.commands);
+                        self.gpu.device().cmd_end_rendering(self.commands);
                     }
                     Step::Copy { from, to, region } => self.copy(*from, *to, region.as_ref())?,
                 }
@@ -147,7 +147,7 @@ impl Recorder<'_> {
         // SAFETY: the caller guarantees it.
         unsafe {
             self.gpu
-                .device
+                .device()
                 .cmd_begin_rendering(self.commands, &rendering);
         }
     }
@@ -155,7 +155,7 @@ impl Recorder<'_> {
     /// # Safety
     /// As for [`Self::steps`], but inside of rendering.
     unsafe fn draw(&self, draw: &Draw, current: &mut Current) {
-        let (device, commands) = (&self.gpu.device, self.commands);
+        let (device, commands) = (&self.gpu.device(), self.commands);
         // SAFETY: the caller guarantees it.
         unsafe {
             if current.pipeline.replace(draw.pipeline) != Some(draw.pipeline) {
@@ -171,7 +171,7 @@ impl Recorder<'_> {
             }
             let words = &self.prepared.words[draw.push.clone()];
             if !words.is_empty() {
-                self.gpu.heaps.cmd_push_data(commands, words);
+                self.gpu.heaps().cmd_push_data(commands, words);
             }
             let streams = &self.prepared.vertex_buffers[draw.vertex_buffers.clone()];
             if !streams.is_empty() {
@@ -190,7 +190,7 @@ impl Recorder<'_> {
             }
             let counts = &draw.counts;
             if let Some(indices) = &draw.indices {
-                self.gpu.maintenance5.cmd_bind_index_buffer2(
+                self.gpu.maintenance5().cmd_bind_index_buffer2(
                     commands,
                     indices.slice.buffer,
                     indices.slice.offset + indices.offset,
@@ -251,10 +251,10 @@ impl Recorder<'_> {
         // SAFETY: the caller guarantees it.
         unsafe {
             self.gpu
-                .device
+                .device()
                 .cmd_set_viewport(self.commands, 0, &[viewport]);
             self.gpu
-                .device
+                .device()
                 .cmd_set_scissor(self.commands, 0, &[scissor]);
         }
     }
@@ -262,7 +262,7 @@ impl Recorder<'_> {
     /// # Safety
     /// As for [`Self::draw`].
     unsafe fn fixed(&self, fixed: &Fixed) {
-        let (device, commands) = (&self.gpu.device, self.commands);
+        let (device, commands) = (&self.gpu.device(), self.commands);
         // SAFETY: the caller guarantees it.
         unsafe {
             device.cmd_set_cull_mode(commands, fixed.cull);
@@ -285,7 +285,7 @@ impl Recorder<'_> {
                 .depth_bias_slope_factor(f32::from_bits(slope))
                 .depth_bias_clamp(f32::from_bits(clamp))
                 .push(&mut representation);
-            self.gpu.depth_bias.cmd_set_depth_bias2(commands, &bias);
+            self.gpu.depth_bias().cmd_set_depth_bias2(commands, &bias);
 
             device.cmd_set_stencil_test_enable(commands, fixed.stencil.is_some());
             let keep = [(vk::StencilOp::KEEP, vk::CompareOp::ALWAYS); 2];
@@ -307,13 +307,13 @@ impl Recorder<'_> {
     /// # Safety
     /// As for [`Self::steps`].
     unsafe fn dispatch(&self, pipeline: usize, words: &[u32], groups: Groups) {
-        let (device, commands) = (&self.gpu.device, self.commands);
+        let (device, commands) = (&self.gpu.device(), self.commands);
         // SAFETY: the caller guarantees it.
         unsafe {
             let pipeline = self.prepared.pipelines[pipeline];
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             if !words.is_empty() {
-                self.gpu.heaps.cmd_push_data(commands, words);
+                self.gpu.heaps().cmd_push_data(commands, words);
             }
             match groups {
                 Groups::Direct([x, y, z]) => device.cmd_dispatch(commands, x, y, z),
@@ -353,7 +353,7 @@ impl Recorder<'_> {
             .dst_image_layout(LAYOUT)
             .regions(&regions);
         // SAFETY: the caller guarantees it.
-        unsafe { self.gpu.device.cmd_copy_image2(self.commands, &info) };
+        unsafe { self.gpu.device().cmd_copy_image2(self.commands, &info) };
         Ok(())
     }
 }

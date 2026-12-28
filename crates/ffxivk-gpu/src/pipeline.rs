@@ -149,7 +149,7 @@ fn with_stages(
         for shader in shaders {
             let info = vk::ShaderModuleCreateInfo::default().code(&shader.code);
             // SAFETY: the code comes from the compiler.
-            modules.push(unsafe { gpu.device.create_shader_module(&info, None) }?);
+            modules.push(unsafe { gpu.device().create_shader_module(&info, None) }?);
         }
         let mut infos: Vec<_> = shaders
             .iter()
@@ -171,7 +171,7 @@ fn with_stages(
     })();
     for module in modules {
         // SAFETY: a pipeline does not need the modules once it exists.
-        unsafe { gpu.device.destroy_shader_module(module, None) };
+        unsafe { gpu.device().destroy_shader_module(module, None) };
     }
     made
 }
@@ -230,7 +230,7 @@ pub fn graphics(gpu: &Gpu, layout: &Layout, state: &Graphics<'_>) -> Result<vk::
         }
         // SAFETY: every structure is alive.
         let made = unsafe {
-            gpu.device
+            gpu.device()
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
         };
         Ok(made.map_err(|(_, error)| error)?[0])
@@ -247,7 +247,7 @@ pub fn compute(gpu: &Gpu, layout: &Layout, shader: &Shader) -> Result<vk::Pipeli
             .push(&mut flags);
         // SAFETY: every structure is alive.
         let made = unsafe {
-            gpu.device
+            gpu.device()
                 .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
         };
         Ok(made.map_err(|(_, error)| error)?[0])
