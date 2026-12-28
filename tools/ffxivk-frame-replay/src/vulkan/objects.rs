@@ -532,6 +532,24 @@ impl<'gpu> Objects<'gpu> {
 
     /// Replaces what resources hold, all parts in order and without padding, as D3D11 lays them out.
     pub fn write(&mut self, contents: &BTreeMap<u64, Vec<u8>>) -> Result<()> {
+        self.replace(contents, &BTreeMap::new())
+    }
+
+    /// The same, but depth that is right already stays. D3D11 shows 24 bits of it and the GPU holds more, which a later
+    /// draw needs when it tests for equal depth.
+    pub fn correct(&mut self, contents: &BTreeMap<u64, Vec<u8>>) -> Result<()> {
+        let packed = |address: &&u64| self.textures.get(address).is_some_and(Texture::is_packed);
+        let packed: Vec<_> = contents.keys().filter(packed).copied().collect();
+        let held = self.read_as_held(packed.into_iter())?;
+        self.replace(contents, &held)
+    }
+
+    /// `held` has what [`Self::correct`] wants to keep, in the form that [`Texture::copies`] describes.
+    fn replace(
+        &mut self,
+        contents: &BTreeMap<u64, Vec<u8>>,
+        held: &BTreeMap<u64, Vec<u8>>,
+    ) -> Result<()> {
         // SAFETY: every upload is over when this function returns.
         unsafe { self.staging.reset() };
         let mut copies = Vec::new();
@@ -543,7 +561,10 @@ impl<'gpu> Objects<'gpu> {
                 continue;
             }
             let texture = self.textures.get(address).ok_or("a resource is missing")?;
-            let data = texture.to_vulkan(data);
+            let mut data = texture.to_vulkan(data);
+            if let Some(held) = held.get(address) {
+                texture.keep_depth(&mut data, held);
+            }
             let slice = self.staging.take(data.len() as u64, BUFFER_ALIGNMENT)?;
             // SAFETY: as above.
             unsafe { slice.write(&data) };
@@ -568,6 +589,20 @@ impl<'gpu> Objects<'gpu> {
 
     /// What resources hold now, in the same form as for [`Self::write`].
     pub fn read(&mut self, addresses: impl Iterator<Item = u64>) -> Result<BTreeMap<u64, Vec<u8>>> {
+        let mut contents = self.read_as_held(addresses)?;
+        for (address, data) in &mut contents {
+            if let Some(texture) = self.textures.get(address) {
+                *data = texture.to_d3d11(data);
+            }
+        }
+        Ok(contents)
+    }
+
+    /// What resources hold now, with textures in the form that [`Texture::copies`] describes.
+    fn read_as_held(
+        &mut self,
+        addresses: impl Iterator<Item = u64>,
+    ) -> Result<BTreeMap<u64, Vec<u8>>> {
         // SAFETY: what was read before was copied.
         unsafe { self.readback.reset() };
         let mut copies = Vec::new();
@@ -612,11 +647,9 @@ impl<'gpu> Objects<'gpu> {
         })?;
         Ok(copies
             .into_iter()
-            .map(|(address, slice, texture)| {
+            .map(|(address, slice, _)| {
                 // SAFETY: the copies are done.
-                let data = unsafe { slice.read() };
-                let data = texture.map_or_else(|| data.to_vec(), |texture| texture.to_d3d11(data));
-                (address, data)
+                (address, unsafe { slice.read() }.to_vec())
             })
             .collect())
     }
@@ -740,6 +773,25 @@ impl Texture {
             out.resize(out.len().next_multiple_of(4), 0);
         }
         out
+    }
+
+    /// Puts the depths of `held` into `data` where both are the same in 24 bits, or one step apart from rounding. Both are
+    /// in the form that [`Self::copies`] describes.
+    fn keep_depth(&self, data: &mut [u8], held: &[u8]) {
+        const APART: f32 = 1.5 / Texture::FARTHEST;
+        let mut start = 0;
+        for (_, extent, _) in self.parts() {
+            let texels = (extent.width * extent.height) as usize;
+            let depths = start..start + texels * DEPTH_BYTES as usize;
+            start = depths.end + texels.next_multiple_of(4);
+            let (data, _) = data[depths.clone()].as_chunks_mut();
+            let (held, _) = held[depths].as_chunks();
+            for (depth, held) in data.iter_mut().zip(held) {
+                if (f32::from_le_bytes(*depth) - f32::from_le_bytes(*held)).abs() < APART {
+                    *depth = *held;
+                }
+            }
+        }
     }
 
     /// The reverse of [`Self::to_vulkan`].

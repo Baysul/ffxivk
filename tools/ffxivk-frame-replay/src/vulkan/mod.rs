@@ -190,7 +190,7 @@ fn run_passes(
         }
         if !options.chained {
             objects
-                .write(&corrections)
+                .correct(&corrections)
                 .map_err(|error| format!("correcting pass {number}: {error}"))?;
         }
     }
