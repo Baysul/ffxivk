@@ -1,7 +1,7 @@
 //! Memory that is handed out in order and freed all at once.
 
 use crate::gpu::{Gpu, Memory, Result};
-use ash::vk;
+use ash::{TaggedStructure as _, vk};
 
 const BLOCK: vk::DeviceSize = 256 << 20;
 
@@ -141,9 +141,7 @@ impl<'gpu> Buffers<'gpu> {
         let mut usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(self.usage);
         // SAFETY: the buffer and its memory belong together, and the size is that of the buffer.
         unsafe {
-            let info = vk::BufferCreateInfo::default()
-                .size(size)
-                .push_next(&mut usage);
+            let info = vk::BufferCreateInfo::default().size(size).push(&mut usage);
             let buffer = device.create_buffer(&info, None)?;
             let needs = device.get_buffer_memory_requirements(buffer);
             let mut flags = vk::MemoryAllocateFlagsInfo::default()
@@ -151,7 +149,7 @@ impl<'gpu> Buffers<'gpu> {
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(needs.size)
                 .memory_type_index(self.gpu.memory_type(needs.memory_type_bits, self.memory)?)
-                .push_next(&mut flags);
+                .push(&mut flags);
             let memory = device.allocate_memory(&info, None)?;
             device.bind_buffer_memory(buffer, memory, 0)?;
             let mapped = if self.memory == Memory::Device {

@@ -11,7 +11,7 @@ ffxivk-cmd-ir = { path = "../../crates/ffxivk-cmd-ir" }
 ffxivk-frame = { path = "../../crates/ffxivk-frame" }
 
 [target.'cfg(not(windows))'.dependencies]
-ash = "0.38"
+ash = { package = "lye", version = "0.1" }
 ffxivk-gpu = { path = "../../crates/ffxivk-gpu" }
 ffxivk-shaders = { path = "../../crates/ffxivk-shaders" }
 half = "2"

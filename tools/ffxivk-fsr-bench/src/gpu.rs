@@ -1,6 +1,6 @@
 //! The least Vulkan that can run and time an upscaler.
 
-use ash::{Device, Entry, Instance, vk};
+use ash::{Device, Entry, Instance, TaggedStructure as _, vk};
 use ffxivk_upscale::ffx::{DeviceContext, Dimensions};
 use std::{error::Error, ffi::CStr};
 
@@ -73,7 +73,7 @@ impl Gpu {
                 })
                 .ok_or("no graphics queue")? as u32;
 
-            let available = instance.enumerate_device_extension_properties(physical)?;
+            let available = instance.enumerate_device_extension_properties(physical, None)?;
             let extensions: Vec<_> = OPTIONAL_EXTENSIONS
                 .iter()
                 .copied()
@@ -92,14 +92,14 @@ impl Gpu {
             let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
             let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut v11)
-                .push_next(&mut v12)
-                .push_next(&mut v13);
+                .push(&mut v11)
+                .push(&mut v12)
+                .push(&mut v13);
             if extensions.contains(&COMPUTE_DERIVATIVES) {
-                features = features.push_next(&mut derivatives);
+                features = features.push(&mut derivatives);
             }
             if extensions.contains(&COOPERATIVE_MATRIX) {
-                features = features.push_next(&mut matrix);
+                features = features.push(&mut matrix);
             }
             instance.get_physical_device_features2(physical, &mut features);
             // Bounds checks would distort the timing.
@@ -111,7 +111,8 @@ impl Gpu {
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&names)
-                .push_next(&mut features);
+                // `push` panics when the structure has a chain of its own.
+                .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
 
             let pool = device.create_command_pool(
@@ -243,7 +244,7 @@ impl Gpu {
             })
             .mip_levels(1)
             .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(vk::SampleCountFlagBits::TYPE_1)
             .usage(usage);
         // SAFETY: the image is bound to memory allocated for it before anything uses it.
         unsafe {

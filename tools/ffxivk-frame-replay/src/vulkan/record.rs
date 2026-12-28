@@ -6,7 +6,7 @@ use super::{
     prepare::{CopyRegion, Draw, Groups, Prepared, Step},
     state::Fixed,
 };
-use ash::vk;
+use ash::{TaggedStructure as _, vk};
 use ffxivk_frame::format::{Shape, mip};
 use ffxivk_gpu::gpu::{Gpu, LAYOUT};
 use std::ops::Range;
@@ -284,8 +284,8 @@ impl Recorder<'_> {
                 .depth_bias_constant_factor(constant as i32 as f32)
                 .depth_bias_slope_factor(f32::from_bits(slope))
                 .depth_bias_clamp(f32::from_bits(clamp))
-                .push_next(&mut representation);
-            (self.gpu.depth_bias.fp().cmd_set_depth_bias2_ext)(commands, &bias);
+                .push(&mut representation);
+            self.gpu.depth_bias.cmd_set_depth_bias2(commands, &bias);
 
             device.cmd_set_stencil_test_enable(commands, fixed.stencil.is_some());
             let keep = [(vk::StencilOp::KEEP, vk::CompareOp::ALWAYS); 2];

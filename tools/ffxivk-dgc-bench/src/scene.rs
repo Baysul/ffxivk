@@ -5,8 +5,11 @@ use crate::{
     gpu::{Buffer, Gpu, Image, Memory},
     screen::{self, Traits},
 };
-use ash::vk;
-use ffxivk_gpu::descriptor_heap::{self, AddressRange, BindInfo, Mapping, MappingInfo};
+use ash::{TaggedStructure as _, vk};
+use ffxivk_gpu::{
+    descriptor_heap::{self, Mapping},
+    gpu::HeapProperties,
+};
 use ffxivk_shaders::{
     Compiler, Result,
     corpus::{Package, spread},
@@ -125,7 +128,7 @@ pub struct Resources {
     pub indices: Buffer,
     resource_heap: Buffer,
     sampler_heap: Buffer,
-    pub heaps: [BindInfo; 2],
+    pub heaps: [vk::BindHeapInfoEXT<'static>; 2],
     images: Vec<Image>,
 }
 
@@ -244,7 +247,11 @@ fn lay_out(
         )
     };
     for (number, buffer) in (0..).zip(descriptors().filter(|d| is_buffer(d.kind))) {
-        mappings.push(Mapping::push_address(buffer.set, buffer.binding, words * 4));
+        mappings.push(descriptor_heap::push_address(
+            buffer.set,
+            buffer.binding,
+            words * 4,
+        ));
         slots.push(Slot::Buffer(number));
         words += 2;
     }
@@ -268,7 +275,7 @@ fn lay_out(
             }
             _ => return Err("other kind of resource"),
         };
-        mappings.push(Mapping::push_index(
+        mappings.push(descriptor_heap::push_index(
             descriptor.set,
             descriptor.binding,
             words * 4,
@@ -363,8 +370,8 @@ impl Shaders {
             .each_ref()
             .map(|code| vk::ShaderModuleCreateInfo::default().code(code));
         let mut mappings = [
-            MappingInfo::new(&self.mappings),
-            MappingInfo::new(&self.mappings),
+            vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(&self.mappings),
+            vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(&self.mappings),
         ];
         let [vertex_mappings, pixel_mappings] = &mut mappings;
         // SAFETY: the modules are destroyed after the pipeline is created, and all infos point to live locals.
@@ -373,15 +380,15 @@ impl Shaders {
             let pixel = gpu.device.create_shader_module(&modules[1], None)?;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .stage(vk::ShaderStageFlagBits::VERTEX)
                     .module(vertex)
                     .name(c"main")
-                    .push_next(vertex_mappings),
+                    .push(vertex_mappings),
                 vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .stage(vk::ShaderStageFlagBits::FRAGMENT)
                     .module(pixel)
                     .name(c"main")
-                    .push_next(pixel_mappings),
+                    .push(pixel_mappings),
             ];
             let streams = [0, 1].map(|binding| {
                 vk::VertexInputBindingDescription::default()
@@ -412,7 +419,7 @@ impl Shaders {
                 .scissor_count(1);
             let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
             let samples = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+                .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
             let depth = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
                 .depth_write_enable(true)
@@ -431,8 +438,8 @@ impl Shaders {
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(targets)
                 .depth_attachment_format(DEPTH);
-            let mut flags =
-                vk::PipelineCreateFlags2CreateInfoKHR::default().flags(descriptor_heap::PIPELINE);
+            let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
+                .flags(vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT);
             let info = vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vertex_input)
@@ -443,8 +450,8 @@ impl Shaders {
                 .depth_stencil_state(&depth)
                 .color_blend_state(&blend)
                 .dynamic_state(&dynamic)
-                .push_next(&mut rendering)
-                .push_next(&mut flags);
+                .push(&mut rendering)
+                .push(&mut flags);
             let made =
                 gpu.device
                     .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
@@ -484,12 +491,12 @@ impl Draw {
 }
 
 impl Resources {
-    pub fn new(gpu: &Gpu, sizes: &descriptor_heap::Properties, kinds: &ImageKinds) -> Result<Self> {
+    pub fn new(gpu: &Gpu, sizes: &HeapProperties, kinds: &ImageKinds) -> Result<Self> {
         type Usage = vk::BufferUsageFlags2KHR;
         if sizes.image_descriptor_size != u64::from(IMAGE_DESCRIPTOR)
             || sizes.sampler_descriptor_size != u64::from(SAMPLER_DESCRIPTOR)
-            || sizes.min_resource_heap_reserved != 0
-            || sizes.min_sampler_heap_reserved != 0
+            || sizes.min_resource_heap_reserved_range != 0
+            || sizes.min_sampler_heap_reserved_range != 0
             || sizes.max_push_data_size < PUSH_WORDS as u64 * 4
         {
             return Err(format!("unexpected descriptor heap properties: {sizes:?}").into());
@@ -530,7 +537,7 @@ impl Resources {
         let heap = |size: u32| {
             gpu.buffer(
                 size.max(1) as usize,
-                descriptor_heap::BUFFER_USAGE,
+                vk::BufferUsageFlags2::DESCRIPTOR_HEAP_EXT,
                 Memory::Upload,
                 !0,
             )
@@ -563,7 +570,7 @@ impl Resources {
             )?;
         }
         let bind = |buffer: &Buffer| {
-            BindInfo::new(AddressRange {
+            vk::BindHeapInfoEXT::default().heap_range(vk::DeviceAddressRangeEXT {
                 address: buffer.address,
                 size: buffer.size as u64,
             })
@@ -680,7 +687,7 @@ fn make_images(
                         })
                         .mip_levels(1)
                         .array_layers(layers)
-                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .samples(vk::SampleCountFlagBits::TYPE_1)
                         .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
                 )?;
                 gpu.device.cmd_pipeline_barrier2(

@@ -240,12 +240,12 @@ fn compile(recording: &Recording, compiler: &dyn Compiler) -> Result<HashMap<u64
     let made = in_parallel(shaders.len(), |index| {
         let (address, shader) = shaders[index];
         let (stage, set) = match shader.stage {
-            Stage::Vertex => (vk::ShaderStageFlags::VERTEX, 0),
-            Stage::Hull => (vk::ShaderStageFlags::TESSELLATION_CONTROL, 1),
-            Stage::Domain => (vk::ShaderStageFlags::TESSELLATION_EVALUATION, 2),
-            Stage::Geometry => (vk::ShaderStageFlags::GEOMETRY, 3),
-            Stage::Pixel => (vk::ShaderStageFlags::FRAGMENT, 4),
-            Stage::Compute => (vk::ShaderStageFlags::COMPUTE, 0),
+            Stage::Vertex => (vk::ShaderStageFlagBits::VERTEX, 0),
+            Stage::Hull => (vk::ShaderStageFlagBits::TESSELLATION_CONTROL, 1),
+            Stage::Domain => (vk::ShaderStageFlagBits::TESSELLATION_EVALUATION, 2),
+            Stage::Geometry => (vk::ShaderStageFlagBits::GEOMETRY, 3),
+            Stage::Pixel => (vk::ShaderStageFlagBits::FRAGMENT, 4),
+            Stage::Compute => (vk::ShaderStageFlagBits::COMPUTE, 0),
         };
         let made = compiler
             .compile(&shader.dxbc, set)
@@ -814,13 +814,13 @@ fn make_pipeline(
         Some(input_layout) => vertex_input(
             input_layout,
             &recording.shaders[&addresses[0]].dxbc,
-            interface(vk::ShaderStageFlags::VERTEX).ok_or("no vertex shader")?,
+            interface(vk::ShaderStageFlagBits::VERTEX).ok_or("no vertex shader")?,
         )?,
         None if *input_layout == 0 => (Vec::new(), Vec::new()),
         None => return Err("an unknown input layout".into()),
     };
-    let outputs =
-        interface(vk::ShaderStageFlags::FRAGMENT).map_or(&[][..], |interface| &interface.outputs);
+    let outputs = interface(vk::ShaderStageFlagBits::FRAGMENT)
+        .map_or(&[][..], |interface| &interface.outputs);
     let blend: Vec<_> = (0..colors.len().min(TARGETS))
         .map(|target| {
             let mut blend = state::blend(blend_state, target);

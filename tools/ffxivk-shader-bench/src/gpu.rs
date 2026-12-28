@@ -1,6 +1,6 @@
 //! Builds pipelines and reads what the driver says about them.
 
-use ash::{Device, Entry, Instance, khr, vk};
+use ash::{Device, Entry, Instance, TaggedStructure as _, khr, vk};
 use ffxivk_shaders::{
     Result,
     spirv::{Interface, reflect},
@@ -71,10 +71,10 @@ impl Gpu {
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut executables)
-                .push_next(&mut v11)
-                .push_next(&mut v12)
-                .push_next(&mut v13);
+                .push(&mut executables)
+                .push(&mut v11)
+                .push(&mut v12)
+                .push(&mut v13);
             instance.get_physical_device_features2(physical, &mut features);
             // D3D11 needs it, and it changes the generated code.
             features.features.robust_buffer_access = vk::TRUE;
@@ -86,9 +86,10 @@ impl Gpu {
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extensions)
-                .push_next(&mut features);
+                // `push` panics when the structure has a chain of its own.
+                .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
-            let statistics = khr::pipeline_executable_properties::Device::new(&instance, &device);
+            let statistics = khr::pipeline_executable_properties::Device::load(&instance, &device);
             Ok(Self {
                 _entry: entry,
                 instance,
@@ -149,21 +150,42 @@ impl Gpu {
         Ok(pair)
     }
 
+    /// # Safety
+    /// The pipeline is alive.
+    unsafe fn executables(
+        &self,
+        pipeline: vk::Pipeline,
+    ) -> Result<Vec<vk::PipelineExecutablePropertiesKHR<'static>>> {
+        let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+        // SAFETY: the caller guarantees it, and the slice is as long as the driver says.
+        unsafe {
+            let count = self
+                .statistics
+                .get_pipeline_executable_properties_len(&info)?;
+            let mut executables = vec![vk::PipelineExecutablePropertiesKHR::default(); count];
+            self.statistics
+                .get_pipeline_executable_properties(&info, &mut executables)?;
+            Ok(executables)
+        }
+    }
+
     fn read_listings(&self, pipeline: vk::Pipeline) -> Result<Vec<Listing>> {
         let mut found = Vec::new();
-        // SAFETY: the pipeline is alive and was created for capturing internal representations. The first call to the
-        // raw function gives each size, and the second fills buffers of those sizes.
+        // SAFETY: the pipeline is alive and was created for capturing internal representations. Each listing is
+        // read twice: first for its size, then into a buffer of that size.
         unsafe {
-            let executables = self.statistics.get_pipeline_executable_properties(
-                &vk::PipelineInfoKHR::default().pipeline(pipeline),
-            )?;
+            let executables = self.executables(pipeline)?;
             for (index, executable) in executables.iter().enumerate() {
                 let info = vk::PipelineExecutableInfoKHR::default()
                     .pipeline(pipeline)
                     .executable_index(index as u32);
-                let mut listings = self
+                let count = self
                     .statistics
-                    .get_pipeline_executable_internal_representations(&info)?;
+                    .get_pipeline_executable_internal_representations_len(&info)?;
+                let mut listings =
+                    vec![vk::PipelineExecutableInternalRepresentationKHR::default(); count];
+                self.statistics
+                    .get_pipeline_executable_internal_representations(&info, &mut listings)?;
                 let mut texts: Vec<Vec<u8>> = listings
                     .iter()
                     .map(|listing| vec![0; listing.data_size])
@@ -171,17 +193,8 @@ impl Gpu {
                 for (listing, text) in listings.iter_mut().zip(&mut texts) {
                     listing.p_data = text.as_mut_ptr().cast();
                 }
-                let mut count = listings.len() as u32;
-                (self
-                    .statistics
-                    .fp()
-                    .get_pipeline_executable_internal_representations_khr)(
-                    self.device.handle(),
-                    &info,
-                    &mut count,
-                    listings.as_mut_ptr(),
-                )
-                .result()?;
+                self.statistics
+                    .get_pipeline_executable_internal_representations(&info, &mut listings)?;
                 for (listing, text) in listings.iter().zip(texts) {
                     found.push(Listing {
                         stage: executable.name_as_c_str()?.to_string_lossy().into_owned(),
@@ -200,16 +213,18 @@ impl Gpu {
         let mut found = Statistics::new();
         // SAFETY: the pipeline is alive and was created for capturing statistics, and `format` says which value is set.
         unsafe {
-            let executables = self.statistics.get_pipeline_executable_properties(
-                &vk::PipelineInfoKHR::default().pipeline(pipeline),
-            )?;
+            let executables = self.executables(pipeline)?;
             for (index, executable) in executables.iter().enumerate() {
                 let stage = executable.name_as_c_str()?.to_string_lossy().into_owned();
-                let values = self.statistics.get_pipeline_executable_statistics(
-                    &vk::PipelineExecutableInfoKHR::default()
-                        .pipeline(pipeline)
-                        .executable_index(index as u32),
-                )?;
+                let info = vk::PipelineExecutableInfoKHR::default()
+                    .pipeline(pipeline)
+                    .executable_index(index as u32);
+                let count = self
+                    .statistics
+                    .get_pipeline_executable_statistics_len(&info)?;
+                let mut values = vec![vk::PipelineExecutableStatisticKHR::default(); count];
+                self.statistics
+                    .get_pipeline_executable_statistics(&info, &mut values)?;
                 for value in &values {
                     use vk::PipelineExecutableStatisticFormatKHR as Kind;
                     let number = match value.format {
@@ -281,11 +296,11 @@ impl Pair<'_> {
     pub fn create(&self, flags: vk::PipelineCreateFlags) -> Result<vk::Pipeline> {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
+                .stage(vk::ShaderStageFlagBits::VERTEX)
                 .module(self.modules[0])
                 .name(c"main"),
             vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .stage(vk::ShaderStageFlagBits::FRAGMENT)
                 .module(self.modules[1])
                 .name(c"main"),
         ];
@@ -311,7 +326,7 @@ impl Pair<'_> {
             .scissor_count(1);
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(true)
             .depth_write_enable(true)
@@ -349,7 +364,7 @@ impl Pair<'_> {
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
             .layout(self.layout)
-            .push_next(&mut rendering);
+            .push(&mut rendering);
         // SAFETY: everything the info points to is a local or belongs to `self`.
         let created = unsafe {
             self.gpu

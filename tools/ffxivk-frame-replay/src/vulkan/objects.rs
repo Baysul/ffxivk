@@ -8,7 +8,6 @@ use ffxivk_frame::{
     recording::Recording,
 };
 use ffxivk_gpu::{
-    descriptor_heap::AddressRange,
     format,
     gpu::{Gpu, LAYOUT, Memory},
     heap::Heaps,
@@ -85,7 +84,7 @@ pub struct Objects<'gpu> {
     /// How often a shader expects another kind of view than the one that is bound.
     pub mismatches: usize,
     /// Descriptors of buffers.
-    ranges: HashMap<(AddressRange, vk::DescriptorType), u32>,
+    ranges: HashMap<(vk::DeviceAddressRangeEXT, vk::DescriptorType), u32>,
     states: HashMap<u64, Vec<u32>>,
     images: Images<'gpu>,
     uploads: Buffers<'gpu>,
@@ -239,7 +238,7 @@ impl<'gpu> Objects<'gpu> {
                 })
                 .mip_levels(mips)
                 .array_layers(layers)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(vk::SampleCountFlagBits::TYPE_1)
                 .usage(usage),
         )?;
         self.textures.insert(
@@ -425,7 +424,7 @@ impl<'gpu> Objects<'gpu> {
                     return self.heaps.empty(slot.kind);
                 }
                 let address = slice.address + first;
-                self.range(AddressRange { address, size }, slot.kind)
+                self.range(vk::DeviceAddressRangeEXT { address, size }, slot.kind)
             }
             _ => {
                 self.mismatches += 1;
@@ -442,14 +441,14 @@ impl<'gpu> Objects<'gpu> {
         }
         let buffer = self.buffers.get(&buffer);
         let slice = buffer.ok_or("a constant buffer is missing")?.slice;
-        let range = AddressRange {
+        let range = vk::DeviceAddressRangeEXT {
             address: slice.address,
             size: slice.size,
         };
         self.range(range, kind)
     }
 
-    fn range(&mut self, range: AddressRange, kind: vk::DescriptorType) -> Result<u32> {
+    fn range(&mut self, range: vk::DeviceAddressRangeEXT, kind: vk::DescriptorType) -> Result<u32> {
         if let Some(index) = self.ranges.get(&(range, kind)) {
             return Ok(*index);
         }

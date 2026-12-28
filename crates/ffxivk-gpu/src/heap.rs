@@ -1,7 +1,6 @@
 //! The two descriptor heaps. A shader finds a descriptor by its number in one of them.
 
 use crate::{
-    descriptor_heap::{self, AddressRange, BindInfo},
     gpu::{Gpu, LAYOUT, Memory, Result},
     memory::{Buffers, Slice},
 };
@@ -33,8 +32,9 @@ impl Heap {
         })
     }
 
-    fn bind_info(&self) -> BindInfo {
-        BindInfo::new(AddressRange {
+    fn bind_info(&self) -> vk::BindHeapInfoEXT<'static> {
+        // RADV reserves nothing in a heap; see `Heaps::new`.
+        vk::BindHeapInfoEXT::default().heap_range(vk::DeviceAddressRangeEXT {
             address: self.slice.address,
             size: self.slice.size,
         })
@@ -69,10 +69,15 @@ pub struct Heaps<'gpu> {
 impl<'gpu> Heaps<'gpu> {
     pub fn new(gpu: &'gpu Gpu) -> Result<Self> {
         let sizes = &gpu.heap_properties;
-        if sizes.min_resource_heap_reserved != 0 || sizes.min_sampler_heap_reserved != 0 {
+        if sizes.min_resource_heap_reserved_range != 0 || sizes.min_sampler_heap_reserved_range != 0
+        {
             return Err("the driver wants a part of the descriptor heaps for itself".into());
         }
-        let mut memory = Buffers::with_usage(gpu, Memory::Upload, descriptor_heap::BUFFER_USAGE);
+        let mut memory = Buffers::with_usage(
+            gpu,
+            Memory::Upload,
+            vk::BufferUsageFlags2::DESCRIPTOR_HEAP_EXT,
+        );
         Ok(Self {
             gpu,
             // Images and buffers share one numbering, so a descriptor takes as much room as the larger kind.
@@ -115,7 +120,11 @@ impl<'gpu> Heaps<'gpu> {
     }
 
     /// `kind` is a uniform or a storage buffer. Reads outside of the range give zero.
-    pub fn buffer(&mut self, range: AddressRange, kind: vk::DescriptorType) -> Result<u32> {
+    pub fn buffer(
+        &mut self,
+        range: vk::DeviceAddressRangeEXT,
+        kind: vk::DescriptorType,
+    ) -> Result<u32> {
         let (index, memory) = self.resources.next()?;
         let size = self.gpu.heap_properties.buffer_descriptor_size as usize;
         self.gpu

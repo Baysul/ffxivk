@@ -5,10 +5,10 @@
 //! that is not there, and the kernel resets the GPU.
 
 use crate::{
-    descriptor_heap::{self, Mapping, MappingInfo},
+    descriptor_heap::{self, Mapping},
     gpu::{Gpu, Result},
 };
-use ash::vk;
+use ash::{TaggedStructure as _, vk};
 use ffxivk_shaders::{
     binding,
     spirv::{Descriptor, Image, Interface},
@@ -60,7 +60,7 @@ pub struct Layout {
 }
 
 pub struct Shader {
-    pub stage: vk::ShaderStageFlags,
+    pub stage: vk::ShaderStageFlagBits,
     /// The descriptor set that it was compiled for. Stages of the same pipeline need different ones.
     pub set: u32,
     pub code: Vec<u32>,
@@ -120,8 +120,12 @@ impl Layout {
         let (set, number, word) = (descriptor.set, descriptor.binding, self.words);
         let register = Register::of(number);
         let stride = strides[usize::from(matches!(register, Register::Sampler(_)))];
-        self.mappings
-            .push(Mapping::push_index(set, number, word as u32 * 4, stride));
+        self.mappings.push(descriptor_heap::push_index(
+            set,
+            number,
+            word as u32 * 4,
+            stride,
+        ));
         self.slots.push(Slot {
             set,
             register,
@@ -147,7 +151,10 @@ fn with_stages(
             // SAFETY: the code comes from the compiler.
             modules.push(unsafe { gpu.device.create_shader_module(&info, None) }?);
         }
-        let mut infos: Vec<_> = shaders.iter().map(|_| MappingInfo::new(mappings)).collect();
+        let mut infos: Vec<_> = shaders
+            .iter()
+            .map(|_| vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(mappings))
+            .collect();
         let stages: Vec<_> = shaders
             .iter()
             .zip(&modules)
@@ -157,7 +164,7 @@ fn with_stages(
                     .stage(shader.stage)
                     .module(*module)
                     .name(c"main")
-                    .push_next(info)
+                    .push(info)
             })
             .collect();
         create(&stages)
@@ -193,9 +200,9 @@ pub fn graphics(gpu: &Gpu, layout: &Layout, state: &Graphics<'_>) -> Result<vk::
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .depth_clamp_enable(true)
         .line_width(1.0)
-        .push_next(&mut clip);
+        .push(&mut clip);
     let samples = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default();
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(state.blend);
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&DYNAMIC_STATE);
@@ -203,8 +210,8 @@ pub fn graphics(gpu: &Gpu, layout: &Layout, state: &Graphics<'_>) -> Result<vk::
         .color_attachment_formats(state.colors)
         .depth_attachment_format(state.depth)
         .stencil_attachment_format(state.stencil);
-    let mut flags =
-        vk::PipelineCreateFlags2CreateInfoKHR::default().flags(descriptor_heap::PIPELINE);
+    let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT);
     with_stages(gpu, state.shaders, &layout.mappings, |stages| {
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(stages)
@@ -216,8 +223,8 @@ pub fn graphics(gpu: &Gpu, layout: &Layout, state: &Graphics<'_>) -> Result<vk::
             .depth_stencil_state(&depth)
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
-            .push_next(&mut rendering)
-            .push_next(&mut flags);
+            .push(&mut rendering)
+            .push(&mut flags);
         if state.patch_control_points != 0 {
             info = info.tessellation_state(&tessellation);
         }
@@ -232,12 +239,12 @@ pub fn graphics(gpu: &Gpu, layout: &Layout, state: &Graphics<'_>) -> Result<vk::
 
 /// `layout` was made for the same shader.
 pub fn compute(gpu: &Gpu, layout: &Layout, shader: &Shader) -> Result<vk::Pipeline> {
-    let mut flags =
-        vk::PipelineCreateFlags2CreateInfoKHR::default().flags(descriptor_heap::PIPELINE);
+    let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT);
     with_stages(gpu, &[shader], &layout.mappings, |stages| {
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stages[0])
-            .push_next(&mut flags);
+            .push(&mut flags);
         // SAFETY: every structure is alive.
         let made = unsafe {
             gpu.device

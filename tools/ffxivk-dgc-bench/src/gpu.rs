@@ -1,7 +1,7 @@
 //! The device, its memory and one frame's worth of command buffers.
 
-use ash::{Device, Entry, Instance, khr, vk};
-use ffxivk_gpu::{descriptor_heap, generated_commands};
+use ash::{Device, Entry, Instance, TaggedStructure as _, ext, khr, vk};
+use ffxivk_gpu::{descriptor_heap, generated_commands, gpu::HeapProperties};
 use ffxivk_shaders::Result;
 use std::{ffi::CStr, time::Duration};
 
@@ -77,10 +77,10 @@ impl Gpu {
 
             const EXTENSIONS: [&CStr; 3] = [
                 khr::maintenance5::NAME,
-                descriptor_heap::NAME,
-                generated_commands::NAME,
+                ext::descriptor_heap::NAME,
+                ext::device_generated_commands::NAME,
             ];
-            let available = instance.enumerate_device_extension_properties(physical)?;
+            let available = instance.enumerate_device_extension_properties(physical, None)?;
             for name in EXTENSIONS {
                 if !available
                     .iter()
@@ -89,17 +89,19 @@ impl Gpu {
                     return Err(format!("{name:?} is not supported").into());
                 }
             }
-            let mut heaps = descriptor_heap::Features::enabled();
-            let mut generated = generated_commands::Features::enabled();
+            let mut heaps =
+                vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(true);
+            let mut generated = vk::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT::default()
+                .device_generated_commands(true);
             let mut maintenance5 =
                 vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut v11)
-                .push_next(&mut v12)
-                .push_next(&mut v13);
+                .push(&mut v11)
+                .push(&mut v12)
+                .push(&mut v13);
             instance.get_physical_device_features2(physical, &mut features);
             features.features.robust_buffer_access = vk::TRUE;
 
@@ -110,10 +112,11 @@ impl Gpu {
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&names)
-                .push_next(&mut heaps)
-                .push_next(&mut generated)
-                .push_next(&mut maintenance5)
-                .push_next(&mut features);
+                .push(&mut heaps)
+                .push(&mut generated)
+                .push(&mut maintenance5)
+                // `push` panics when the structure has a chain of its own.
+                .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
             Ok(Self {
                 heaps: descriptor_heap::Device::new(&instance, &device),
@@ -186,7 +189,7 @@ impl Gpu {
             let handle = self.device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size as u64)
-                    .push_next(&mut usage),
+                    .push(&mut usage),
                 None,
             )?;
             let needs = self.device.get_buffer_memory_requirements(handle);
@@ -195,7 +198,7 @@ impl Gpu {
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(needs.size)
                 .memory_type_index(self.memory_type(needs.memory_type_bits & allowed, memory)?)
-                .push_next(&mut flags);
+                .push(&mut flags);
             let allocation = self.device.allocate_memory(&info, None)?;
             self.device.bind_buffer_memory(handle, allocation, 0)?;
             let mapped = if memory == Memory::Device {
@@ -249,9 +252,9 @@ impl Gpu {
         }
     }
 
-    pub fn heap_properties(&self) -> descriptor_heap::Properties {
-        let mut heaps = descriptor_heap::Properties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut heaps);
+    pub fn heap_properties(&self) -> HeapProperties {
+        let mut heaps = HeapProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut heaps);
         // SAFETY: the physical device belongs to the live instance and supports the extension.
         unsafe {
             self.instance

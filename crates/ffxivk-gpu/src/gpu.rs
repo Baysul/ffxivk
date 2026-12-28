@@ -1,15 +1,16 @@
 //! The device, with exactly the features that this project builds on. There is no fallback for a driver without them.
 
 use crate::descriptor_heap;
-use ash::{Device, Entry, Instance, ext, khr, vk};
+use ash::{Device, Entry, Instance, TaggedStructure as _, ext, khr, vk};
 use std::{error::Error, ffi::CStr};
 
+pub type HeapProperties = vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'static>;
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
 const EXTENSIONS: [&CStr; 6] = [
     khr::maintenance5::NAME,
-    descriptor_heap::NAME,
+    ext::descriptor_heap::NAME,
     ext::depth_bias_control::NAME,
     ext::depth_clip_enable::NAME,
     ext::dynamic_rendering_unused_attachments::NAME,
@@ -33,7 +34,7 @@ pub struct Gpu {
     instance: Instance,
     pub device: Device,
     pub heaps: descriptor_heap::Device,
-    pub heap_properties: descriptor_heap::Properties,
+    pub heap_properties: HeapProperties,
     pub depth_bias: ext::depth_bias_control::Device,
     pub maintenance5: khr::maintenance5::Device,
     pub queue: vk::Queue,
@@ -64,7 +65,7 @@ impl Gpu {
                     properties.device_type == kind
                 })
                 .ok_or_else(|| format!("no device of the kind {kind:?}"))?;
-            let available = instance.enumerate_device_extension_properties(physical)?;
+            let available = instance.enumerate_device_extension_properties(physical, None)?;
             for name in EXTENSIONS {
                 if !available
                     .iter()
@@ -74,7 +75,8 @@ impl Gpu {
                 }
             }
 
-            let mut heaps = descriptor_heap::Features::enabled();
+            let mut heaps =
+                vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(true);
             let mut maintenance5 =
                 vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
             let mut depth_bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default()
@@ -95,9 +97,9 @@ impl Gpu {
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut v11)
-                .push_next(&mut v12)
-                .push_next(&mut v13);
+                .push(&mut v11)
+                .push(&mut v12)
+                .push(&mut v13);
             instance.get_physical_device_features2(physical, &mut features);
 
             let queues = [vk::DeviceQueueCreateInfo::default()
@@ -107,18 +109,19 @@ impl Gpu {
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&names)
-                .push_next(&mut heaps)
-                .push_next(&mut maintenance5)
-                .push_next(&mut depth_bias)
-                .push_next(&mut depth_clip)
-                .push_next(&mut unused)
-                .push_next(&mut robustness)
-                .push_next(&mut features);
+                .push(&mut heaps)
+                .push(&mut maintenance5)
+                .push(&mut depth_bias)
+                .push(&mut depth_clip)
+                .push(&mut unused)
+                .push(&mut robustness)
+                // `push` panics when the structure has a chain of its own.
+                .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
 
-            let mut heap_properties = descriptor_heap::Properties::default();
+            let mut heap_properties = HeapProperties::default();
             let mut properties =
-                vk::PhysicalDeviceProperties2::default().push_next(&mut heap_properties);
+                vk::PhysicalDeviceProperties2::default().push(&mut heap_properties);
             instance.get_physical_device_properties2(physical, &mut properties);
             let name = properties
                 .properties
@@ -128,8 +131,8 @@ impl Gpu {
             Ok(Self {
                 heaps: descriptor_heap::Device::new(&instance, &device),
                 heap_properties,
-                depth_bias: ext::depth_bias_control::Device::new(&instance, &device),
-                maintenance5: khr::maintenance5::Device::new(&instance, &device),
+                depth_bias: ext::depth_bias_control::Device::load(&instance, &device),
+                maintenance5: khr::maintenance5::Device::load(&instance, &device),
                 queue: device.get_device_queue(0, 0),
                 memory: instance.get_physical_device_memory_properties(physical),
                 pool: device.create_command_pool(

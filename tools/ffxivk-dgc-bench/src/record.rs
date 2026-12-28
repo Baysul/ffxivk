@@ -4,14 +4,8 @@ use crate::{
     gpu::{Buffer, Gpu, Memory, Stamp},
     scene::{DEPTH, Draw, PUSH_WORDS, Resources, SIZE, STREAMS, STRIDES, Scene, transition},
 };
-use ash::vk;
-use ffxivk_gpu::{
-    descriptor_heap::InheritanceInfo,
-    generated_commands::{
-        CommandsLayout, Draws, IndexBuffer, PREPROCESS_BUFFER_USAGE, PREPROCESS_STAGE,
-        PREPROCESS_WRITE, Token, VertexBuffer,
-    },
-};
+use ash::{TaggedStructure as _, vk};
+use ffxivk_gpu::generated_commands::{Draws, Token};
 use ffxivk_shaders::Result;
 use std::{
     hint::spin_loop,
@@ -86,7 +80,7 @@ struct Run {
 }
 
 struct Generated {
-    layout: CommandsLayout,
+    layout: vk::IndirectCommandsLayoutEXT,
     explicit: bool,
     runs: Vec<Run>,
     records: Buffer,
@@ -103,7 +97,10 @@ struct RecordTail {
     _pad: u32,
 }
 
-const _: () = assert!(size_of::<VertexBuffer>() == 16 && size_of::<IndexBuffer>() == 16);
+const _: () = assert!(
+    size_of::<vk::BindVertexBufferIndirectCommandEXT>() == 16
+        && size_of::<vk::BindIndexBufferIndirectCommandEXT>() == 16
+);
 const _: () = assert!(size_of::<vk::DrawIndexedIndirectCommand>() == 20);
 
 const fn low_high(address: u64) -> [u32; 2] {
@@ -418,7 +415,8 @@ impl Generated {
             )?,
             preprocess: gpu.buffer(
                 size.max(4) as usize,
-                PREPROCESS_BUFFER_USAGE | vk::BufferUsageFlags2KHR::INDIRECT_BUFFER,
+                vk::BufferUsageFlags2KHR::PREPROCESS_BUFFER_EXT
+                    | vk::BufferUsageFlags2KHR::INDIRECT_BUFFER,
                 Memory::Device,
                 allowed,
             )?,
@@ -498,8 +496,8 @@ impl Generated {
         }
         if self.explicit {
             let barrier = vk::MemoryBarrier2::default()
-                .src_stage_mask(PREPROCESS_STAGE)
-                .src_access_mask(PREPROCESS_WRITE)
+                .src_stage_mask(vk::PipelineStageFlags2::COMMAND_PREPROCESS_EXT)
+                .src_access_mask(vk::AccessFlags2::COMMAND_PREPROCESS_WRITE_EXT)
                 .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
                 .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
             // SAFETY: as above.
@@ -598,19 +596,21 @@ impl Shared {
         let slot = &self.slots[index];
         let share = |index: usize| index * frame.draws.len() / shares;
         let [samplers, resources] = &frame.resources.heaps;
-        let mut heaps = InheritanceInfo::new(samplers, resources);
+        let mut heaps = vk::CommandBufferInheritanceDescriptorHeapInfoEXT::default()
+            .sampler_heap_bind_info(samplers)
+            .resource_heap_bind_info(resources);
         let mut rendering = vk::CommandBufferInheritanceRenderingInfo::default()
             .color_attachment_formats(&frame.scene.targets)
             .depth_attachment_format(DEPTH)
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
         let inheritance = vk::CommandBufferInheritanceInfo::default()
-            .push_next(&mut rendering)
-            .push_next(&mut heaps);
+            .push(&mut rendering)
+            .push(&mut heaps);
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE)
             .inheritance_info(&inheritance);
         // SAFETY: each worker has a pool of its own, whose last frame has finished.
-        let result: ash::prelude::VkResult<()> = unsafe {
+        let result: ash::VkResult<()> = unsafe {
             let device = &frame.gpu.device;
             (|| {
                 device.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;

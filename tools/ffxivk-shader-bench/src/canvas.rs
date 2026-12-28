@@ -223,7 +223,7 @@ impl<'a> Canvas<'a> {
                     depth: 1,
                 })
                 .array_layers(LAYERS)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(vk::SampleCountFlagBits::TYPE_1)
                 .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
             self.textures = [
                 self.image(&flat.format(COLOR_TEXTURE).mip_levels(LEVELS))?,
@@ -239,7 +239,7 @@ impl<'a> Canvas<'a> {
                         })
                         .mip_levels(1)
                         .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .samples(vk::SampleCountFlagBits::TYPE_1)
                         .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
                 )?,
             ];
@@ -248,7 +248,7 @@ impl<'a> Canvas<'a> {
                 .extent(SIZE.into())
                 .mip_levels(1)
                 .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1);
+                .samples(vk::SampleCountFlagBits::TYPE_1);
             for _ in 0..TARGETS {
                 let image = self.image(&target.format(COLOR).usage(
                     vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,

@@ -329,7 +329,7 @@ impl Attachments {
                     })
                     .mip_levels(1)
                     .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(vk::SampleCountFlagBits::TYPE_1)
                     .usage(usage | vk::ImageUsageFlags::TRANSFER_SRC),
             )?;
             // SAFETY: the image is alive, and the view is destroyed before it.
