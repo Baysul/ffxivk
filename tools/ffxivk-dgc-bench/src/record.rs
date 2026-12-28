@@ -380,18 +380,21 @@ impl Generated {
             (Token::IndexBuffer, push + 32),
             (Token::DrawIndexed, push + 48),
         ];
-        let layout = gpu
-            .generated
-            .create_layout(&tokens, record_size(scene) as u32, explicit)?;
+        // SAFETY: the pipelines have both bindings, and the offsets are those of a record.
+        let layout = unsafe {
+            gpu.generated
+                .create_layout(&tokens, record_size(scene) as u32, explicit)
+        }?;
 
         let mut runs: Vec<Run> = Vec::new();
         let (mut size, mut allowed) = (0, !0);
         for group in draws.chunk_by(|a, b| a.pipeline == b.pipeline) {
-            let needs = gpu.generated.preprocess_memory(
-                layout,
-                scene.pipelines[group[0].pipeline as usize].handle,
-                group.len() as u32,
-            );
+            let pipeline = scene.pipelines[group[0].pipeline as usize].handle;
+            // SAFETY: the layout is new, and the scene keeps its pipelines.
+            let needs = unsafe {
+                gpu.generated
+                    .preprocess_memory(layout, pipeline, group.len() as u32)
+            };
             let first = runs.last().map_or(0, |run| run.first + run.count);
             let preprocess = u64::next_multiple_of(size, needs.alignment);
             runs.push(Run {

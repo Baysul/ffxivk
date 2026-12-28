@@ -62,7 +62,10 @@ impl Device {
 
     /// Describes records of `stride` bytes with these tokens at these offsets. `explicit` layouts need
     /// [`Self::cmd_preprocess`] first, and others cannot use it.
-    pub fn create_layout(
+    ///
+    /// # Safety
+    /// As for `vkCreateIndirectCommandsLayoutEXT`: the driver checks neither the bindings nor the offsets.
+    pub unsafe fn create_layout(
         &self,
         tokens: &[(Token, u32)],
         stride: u32,
@@ -143,7 +146,7 @@ impl Device {
             .shader_stages(STAGES)
             .indirect_stride(stride)
             .tokens(&tokens);
-        // SAFETY: every pointer in the info is to a local that outlives the call.
+        // SAFETY: every pointer in the info is to a local that outlives the call, and the caller guarantees the rest.
         unsafe { self.0.create_indirect_commands_layout(&info, None) }
     }
 
@@ -155,7 +158,10 @@ impl Device {
     }
 
     /// What `draws` draws with this pipeline need as preprocess memory.
-    pub fn preprocess_memory(
+    ///
+    /// # Safety
+    /// The layout and the pipeline are alive.
+    pub unsafe fn preprocess_memory(
         &self,
         layout: vk::IndirectCommandsLayoutEXT,
         pipeline: vk::Pipeline,
@@ -167,7 +173,7 @@ impl Device {
             .max_sequence_count(draws)
             .push(&mut pipeline);
         let mut requirements = vk::MemoryRequirements2::default();
-        // SAFETY: every pointer is valid for the call.
+        // SAFETY: the caller guarantees the handles, and every pointer is valid for the call.
         unsafe {
             self.0
                 .get_generated_commands_memory_requirements(&info, &mut requirements);

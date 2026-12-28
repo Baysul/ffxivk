@@ -57,18 +57,26 @@ impl Device {
     }
 
     /// Writes one sampler descriptor to `target`.
-    pub fn write_sampler(
+    ///
+    /// # Safety
+    /// `target` has room for the device's sampler descriptors, which the driver does not check. What the info points to
+    /// is alive.
+    pub unsafe fn write_sampler(
         &self,
         sampler: &vk::SamplerCreateInfo<'_>,
         target: &mut [u8],
     ) -> VkResult<()> {
         let target = vk::HostAddressRangeEXT::default().address(target);
-        // SAFETY: both are valid for the call.
+        // SAFETY: the caller guarantees it.
         unsafe { self.0.write_sampler_descriptors(&[*sampler], &[target]) }
     }
 
-    /// Writes the descriptor of a sampled or a storage image to `target`.
-    pub fn write_image(
+    /// Writes the descriptor of an image to `target`.
+    ///
+    /// # Safety
+    /// `kind` is a sampled or a storage image, the view's image is alive and allows that use, and `target` has room for
+    /// the device's image descriptors, which the driver does not check.
+    pub unsafe fn write_image(
         &self,
         view: &vk::ImageViewCreateInfo<'_>,
         layout: vk::ImageLayout,
@@ -79,12 +87,16 @@ impl Device {
             .view(view)
             .layout(layout);
         let data = vk::ResourceDescriptorDataEXT { p_image: &image };
-        // SAFETY: the data is what this kind of descriptor takes.
+        // SAFETY: the data is what this kind of descriptor takes, and the caller guarantees the rest.
         unsafe { self.write_resource(kind, data, target) }
     }
 
-    /// Writes the descriptor of a uniform or a storage buffer to `target`.
-    pub fn write_buffer(
+    /// Writes the descriptor of a buffer to `target`.
+    ///
+    /// # Safety
+    /// `kind` is a uniform or a storage buffer, and `target` has room for the device's buffer descriptors, which the
+    /// driver does not check.
+    pub unsafe fn write_buffer(
         &self,
         range: vk::DeviceAddressRangeEXT,
         kind: vk::DescriptorType,
@@ -93,19 +105,23 @@ impl Device {
         let data = vk::ResourceDescriptorDataEXT {
             p_address_range: &range,
         };
-        // SAFETY: the data is what this kind of descriptor takes.
+        // SAFETY: the data is what this kind of descriptor takes, and the caller guarantees the rest.
         unsafe { self.write_resource(kind, data, target) }
     }
 
-    /// Writes a descriptor that shows nothing. The device needs the feature `nullDescriptor`.
-    pub fn write_empty(&self, kind: vk::DescriptorType, target: &mut [u8]) -> VkResult<()> {
+    /// Writes a descriptor that shows nothing.
+    ///
+    /// # Safety
+    /// The device has the feature `nullDescriptor`. `kind` belongs in the resource heap, and `target` has room for the
+    /// device's descriptors of that kind, which the driver does not check.
+    pub unsafe fn write_empty(&self, kind: vk::DescriptorType, target: &mut [u8]) -> VkResult<()> {
         let data = vk::ResourceDescriptorDataEXT { p_image: null() };
-        // SAFETY: null is allowed with that feature.
+        // SAFETY: null is allowed with that feature, and the caller guarantees the rest.
         unsafe { self.write_resource(kind, data, target) }
     }
 
     /// # Safety
-    /// `data` is what a descriptor of this kind is made from, or null.
+    /// `data` is what a descriptor of this kind is made from, or null, and `target` has room for the descriptor.
     unsafe fn write_resource(
         &self,
         kind: vk::DescriptorType,
@@ -114,7 +130,7 @@ impl Device {
     ) -> VkResult<()> {
         let info = vk::ResourceDescriptorInfoEXT::default().ty(kind).data(data);
         let target = vk::HostAddressRangeEXT::default().address(target);
-        // SAFETY: every pointer is valid for the call.
+        // SAFETY: the caller guarantees it, and every pointer is valid for the call.
         unsafe { self.0.write_resource_descriptors(&[info], &[target]) }
     }
 

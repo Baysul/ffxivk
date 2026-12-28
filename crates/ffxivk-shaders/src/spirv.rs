@@ -169,12 +169,17 @@ pub fn reflect(module: &[u32]) -> Result<Interface> {
         let Some(Type::Pointer(mut target)) = types.get(&pointer).copied() else {
             return Err("a variable is not a pointer".into());
         };
+        let mut is_array = false;
         while let Some(Type::Of(element)) = types.get(&target) {
             target = *element;
+            is_array = true;
         }
         let kind = types.get(&target).copied();
         let decoration = |name| decorations.get(&(id, name)).copied();
         if let (Some(set), Some(binding)) = (decoration(DESCRIPTOR_SET), decoration(BINDING)) {
+            if is_array {
+                return Err("an array of descriptors, which needs more than one place".into());
+            }
             let block = |name| decorations.contains_key(&(target, name));
             let image = match kind {
                 Some(Type::Image { image, .. }) => image,

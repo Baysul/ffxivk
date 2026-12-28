@@ -105,17 +105,33 @@ impl<'gpu> Heaps<'gpu> {
         [self.resources.stride, self.samplers.stride]
     }
 
-    /// `kind` is a sampled or a storage image.
-    pub fn image(
+    /// The next free resource descriptor and as much of its memory as this kind takes.
+    fn resource(&mut self, kind: vk::DescriptorType) -> Result<(u32, &mut [u8])> {
+        use vk::DescriptorType as Kind;
+        let sizes = &self.gpu.heap_properties;
+        let size = match kind {
+            Kind::SAMPLED_IMAGE | Kind::STORAGE_IMAGE => sizes.image_descriptor_size,
+            Kind::UNIFORM_BUFFER
+            | Kind::STORAGE_BUFFER
+            | Kind::UNIFORM_TEXEL_BUFFER
+            | Kind::STORAGE_TEXEL_BUFFER => sizes.buffer_descriptor_size,
+            _ => return Err(format!("{kind:?} in the resource heap").into()),
+        };
+        let (index, memory) = self.resources.next()?;
+        Ok((index, &mut memory[..size as usize]))
+    }
+
+    /// # Safety
+    /// `kind` is a sampled or a storage image, and the view's image is alive and allows that use.
+    pub unsafe fn image(
         &mut self,
         view: &vk::ImageViewCreateInfo<'_>,
         kind: vk::DescriptorType,
     ) -> Result<u32> {
-        let (index, memory) = self.resources.next()?;
-        let size = self.gpu.heap_properties.image_descriptor_size as usize;
-        self.gpu
-            .heaps
-            .write_image(view, LAYOUT, kind, &mut memory[..size])?;
+        let gpu = self.gpu;
+        let (index, memory) = self.resource(kind)?;
+        // SAFETY: the caller guarantees the kind and the image, and the memory fits the kind.
+        unsafe { gpu.heaps.write_image(view, LAYOUT, kind, memory) }?;
         Ok(index)
     }
 
@@ -125,11 +141,16 @@ impl<'gpu> Heaps<'gpu> {
         range: vk::DeviceAddressRangeEXT,
         kind: vk::DescriptorType,
     ) -> Result<u32> {
-        let (index, memory) = self.resources.next()?;
-        let size = self.gpu.heap_properties.buffer_descriptor_size as usize;
-        self.gpu
-            .heaps
-            .write_buffer(range, kind, &mut memory[..size])?;
+        if !matches!(
+            kind,
+            vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER
+        ) {
+            return Err(format!("{kind:?} for a range of a buffer").into());
+        }
+        let gpu = self.gpu;
+        let (index, memory) = self.resource(kind)?;
+        // SAFETY: the kind was checked, and the memory fits it.
+        unsafe { gpu.heaps.write_buffer(range, kind, memory) }?;
         Ok(index)
     }
 
@@ -138,25 +159,20 @@ impl<'gpu> Heaps<'gpu> {
         if let Some(index) = self.empty.get(&kind) {
             return Ok(*index);
         }
-        let (index, memory) = self.resources.next()?;
-        let size = if matches!(
-            kind,
-            vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER
-        ) {
-            self.gpu.heap_properties.buffer_descriptor_size
-        } else {
-            self.gpu.heap_properties.image_descriptor_size
-        };
-        self.gpu
-            .heaps
-            .write_empty(kind, &mut memory[..size as usize])?;
+        let gpu = self.gpu;
+        let (index, memory) = self.resource(kind)?;
+        // SAFETY: `Gpu` enables `nullDescriptor`, and the memory fits the kind.
+        unsafe { gpu.heaps.write_empty(kind, memory) }?;
         self.empty.insert(kind, index);
         Ok(index)
     }
 
-    pub fn sampler(&mut self, sampler: &vk::SamplerCreateInfo<'_>) -> Result<u32> {
+    /// # Safety
+    /// What the info points to is alive.
+    pub unsafe fn sampler(&mut self, sampler: &vk::SamplerCreateInfo<'_>) -> Result<u32> {
         let (index, memory) = self.samplers.next()?;
-        self.gpu.heaps.write_sampler(sampler, memory)?;
+        // SAFETY: the caller guarantees the info, and the memory is as large as the device's sampler descriptors.
+        unsafe { self.gpu.heaps.write_sampler(sampler, memory) }?;
         Ok(index)
     }
 

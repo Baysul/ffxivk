@@ -564,10 +564,13 @@ impl Resources {
                 .address_mode_u(address)
                 .address_mode_v(address)
                 .address_mode_w(address);
-            gpu.heaps.write_sampler(
-                &info,
-                descriptor(&mut sampler_heap, sampler, SAMPLER_DESCRIPTOR),
-            )?;
+            // SAFETY: the info points to nothing, and `new` checked the size of descriptors.
+            unsafe {
+                gpu.heaps.write_sampler(
+                    &info,
+                    descriptor(&mut sampler_heap, sampler, SAMPLER_DESCRIPTOR),
+                )
+            }?;
         }
         let bind = |buffer: &Buffer| {
             vk::BindHeapInfoEXT::default().heap_range(vk::DeviceAddressRangeEXT {

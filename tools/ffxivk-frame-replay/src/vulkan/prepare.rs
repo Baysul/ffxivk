@@ -3,7 +3,7 @@
 
 use super::{
     Result,
-    objects::{Attachment, Objects, Origin},
+    objects::{Attachment, Objects, Origin, check_size},
     state::{self, Fixed},
 };
 use ash::vk;
@@ -533,6 +533,7 @@ impl Preparation<'_, '_> {
         if buffer.is_written {
             return Err("a buffer that the CPU and shaders write to".into());
         }
+        check_size(data, buffer.size)?;
         buffer.slice = slice;
         Ok(())
     }

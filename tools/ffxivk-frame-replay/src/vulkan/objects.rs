@@ -97,6 +97,14 @@ pub fn words(description: &[u8]) -> Vec<u32> {
     words.iter().map(|word| u32::from_le_bytes(*word)).collect()
 }
 
+/// Copies and views go by the size that a buffer was made with, so its contents have to be as long.
+pub fn check_size(contents: &[u8], size: u32) -> Result<()> {
+    if contents.len() != size as usize {
+        return Err(format!("{} bytes for a buffer of {size}", contents.len()).into());
+    }
+    Ok(())
+}
+
 impl<'gpu> Objects<'gpu> {
     pub fn new(gpu: &'gpu Gpu, recording: &Recording) -> Result<Self> {
         let mut objects = Self {
@@ -116,7 +124,8 @@ impl<'gpu> Objects<'gpu> {
             staging: Buffers::new(gpu, Memory::Upload),
             readback: Buffers::new(gpu, Memory::Readback),
         };
-        let default = objects.heaps.sampler(&state::sampler(&state::SAMPLER))?;
+        // SAFETY: the info points to nothing.
+        let default = unsafe { objects.heaps.sampler(&state::sampler(&state::SAMPLER)) }?;
         objects.samplers.insert(0, default);
         for object in &recording.objects {
             objects
@@ -147,6 +156,7 @@ impl<'gpu> Objects<'gpu> {
                 let contents = recording
                     .contents(object.address, Moment::Before)
                     .ok_or("the contents are missing")?;
+                check_size(contents[0].1, words[0])?;
                 let slice = self.upload(Origin::Before(object.address), contents[0].1)?;
                 self.buffers.insert(
                     object.address,
@@ -174,7 +184,8 @@ impl<'gpu> Objects<'gpu> {
                 self.attachments.insert(object.address, attachment);
             }
             ObjectKind::Sampler => {
-                let sampler = self.heaps.sampler(&state::sampler(&words))?;
+                // SAFETY: the info points to nothing.
+                let sampler = unsafe { self.heaps.sampler(&state::sampler(&words)) }?;
                 self.samplers.insert(object.address, sampler);
             }
             ObjectKind::BlendState
@@ -282,7 +293,9 @@ impl<'gpu> Objects<'gpu> {
                 base_array_layer: first_layer,
                 layer_count: layers,
             });
-        Ok(View::Image(self.heaps.image(&info, kind)?, kind, view_type))
+        // SAFETY: the image lives as long as the heaps, and the callers name an image of the kind that they are for.
+        let index = unsafe { self.heaps.image(&info, kind) }?;
+        Ok(View::Image(index, kind, view_type))
     }
 
     fn buffer_view(&self, buffer: u64, first: u32, count: u32, raw: bool) -> Result<View> {
