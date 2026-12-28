@@ -29,6 +29,11 @@ pub struct Pass {
     pub shaders: BTreeSet<(Stage, u64)>,
 }
 
+/// The file that holds what a resource contained after a pass, all parts in order and without padding.
+pub fn reference_file(pass: usize, resource: u64) -> String {
+    format!("{pass:03}-{resource:x}.bin")
+}
+
 #[derive(Default)]
 struct State {
     shaders: BTreeMap<Stage, u64>,

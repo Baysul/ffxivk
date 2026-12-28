@@ -137,6 +137,19 @@ impl Shape {
         (slices - 1) * depth_pitch as usize + (rows - 1) * row_pitch as usize + row
     }
 
+    /// A part without the padding between rows and slices.
+    pub fn tight(self, part: u32, data: &[u8], row_pitch: u32, depth_pitch: u32) -> Vec<u8> {
+        let [row, rows, slices] = self.extent(part, None);
+        let mut out = Vec::with_capacity(row * rows * slices);
+        for slice in 0..slices {
+            for line in 0..rows {
+                let from = slice * depth_pitch as usize + line * row_pitch as usize;
+                out.extend_from_slice(&data[from..from + row]);
+            }
+        }
+        out
+    }
+
     /// Bytes of all parts without padding.
     pub fn bytes(self) -> u64 {
         (0..self.parts())

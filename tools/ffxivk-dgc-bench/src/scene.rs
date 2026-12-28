@@ -715,13 +715,14 @@ fn make_images(
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     )]),
                 );
-                gpu.heaps.write_sampled_image(
+                gpu.heaps.write_image(
                     &vk::ImageViewCreateInfo::default()
                         .image(image.handle)
                         .view_type(kind.view)
                         .format(format)
                         .subresource_range(COLOR_LAYERS),
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::DescriptorType::SAMPLED_IMAGE,
                     descriptor(heap, first * IMAGES_PER_KIND + number, IMAGE_DESCRIPTOR),
                 )?;
                 images.push(image);

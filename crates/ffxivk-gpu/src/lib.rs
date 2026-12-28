@@ -1,9 +1,15 @@
-//! Vulkan extensions that `ash` 0.38 does not have yet: only the parts this project calls.
+//! The Vulkan side of the backend. It knows nothing of the game's engine.
 //!
-//! Layouts are asserted against `vulkan_core.h` 1.4.370. Drop these modules when `ash` has them.
+//! [`descriptor_heap`] and [`generated_commands`] are extensions that `ash` 0.38 does not have yet: only the parts this
+//! project calls. Their layouts are asserted against `vulkan_core.h` 1.4.370. Drop them when `ash` has them.
 
 pub mod descriptor_heap;
+pub mod format;
 pub mod generated_commands;
+pub mod gpu;
+pub mod heap;
+pub mod memory;
+pub mod pipeline;
 
 use ash::vk;
 

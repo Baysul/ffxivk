@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 ash = "0.38"
+ffxivk-shaders = { path = "../ffxivk-shaders" }
 
 [lints]
 workspace = true

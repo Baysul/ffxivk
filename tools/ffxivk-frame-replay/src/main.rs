@@ -2,12 +2,14 @@
 //!
 //! `check` works anywhere. It says what a recording holds, and whether each D3D11 draw can be traced back to a command
 //! in the queue. `passes` lists what each pass reads and writes. `replay` needs Windows or Wine with DXVK. It runs the calls on a new device and compares every resource
-//! that the frame wrote with what the game had at the end.
+//! that the frame wrote with what the game had at the end. `reference` runs them too, and saves what every pass wrote.
 
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
 mod replay;
+#[cfg(not(windows))]
+mod vulkan;
 
 use ffxivk_frame::{
     Call, ObjectKind, Stage,
@@ -24,15 +26,23 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: check <recording>\n       passes <recording>\n       replay <recording> [<directory for what differs>]";
+const USAGE: &str = "usage: check <recording>\n       passes <recording>\n       replay <recording> [<directory for what differs>]\n       \
+                     reference <recording> <directory>\n       \
+                     vulkan <recording> <reference> <libffxivk_dxbc.so> [real-gpu] [chained] [passes=<first>..<end>] [draws=<first>..<end>]";
 
 fn main() -> Result<()> {
     let arguments: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
+    #[cfg(not(windows))]
+    if let [mode, directory, reference, compiler, options @ ..] = &arguments[..]
+        && mode.as_os_str() == "vulkan"
+    {
+        let options = options.iter().filter_map(|option| option.to_str());
+        let options = vulkan::Options::parse(options).ok_or(USAGE)?;
+        return vulkan::run(&Recording::load(directory)?, reference, compiler, &options);
+    }
     let (mode, directory, output) = match &arguments[..] {
         [mode, directory] => (mode, directory, None),
-        [mode, directory, output] if mode.as_os_str() == "replay" => {
-            (mode, directory, Some(output.as_path()))
-        }
+        [mode, directory, output] => (mode, directory, Some(output.as_path())),
         _ => return Err(USAGE.into()),
     };
     let recording = Recording::load(directory)?;
@@ -44,8 +54,10 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Some("replay") => replay::run(&recording, output),
+        #[cfg(windows)]
+        Some("reference") => replay::write_reference(&recording, output.ok_or(USAGE)?),
         #[cfg(not(windows))]
-        Some("replay") => {
+        Some("replay" | "reference") => {
             let _ = output;
             Err("this needs the Windows build, under Wine with DXVK".into())
         }

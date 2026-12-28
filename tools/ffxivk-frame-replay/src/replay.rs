@@ -5,7 +5,7 @@ use crate::{
     device::{self, Objects},
 };
 use ffxivk_frame::{
-    Call, Moment, Stage, call::Region, format::Shape, pairing, recording::Recording,
+    Call, Moment, Stage, call::Region, format::Shape, pairing, passes, recording::Recording,
 };
 use std::{collections::BTreeMap, fs, path::Path};
 use windows::{
@@ -38,6 +38,36 @@ pub fn run(recording: &Recording, output: Option<&Path>) -> Result<()> {
     }
     println!("{} calls run", recording.calls().len());
     compare(&device, &context, &objects, recording, output)
+}
+
+/// Saves what each pass wrote, to compare another renderer with.
+pub fn write_reference(recording: &Recording, output: &Path) -> Result<()> {
+    let (device, context) = device::create()?;
+    let pairing = pairing::pair(recording)?;
+    let (objects, problems) = Objects::new(&device, &context, recording, &pairing.layouts);
+    if let Some(problem) = problems.first() {
+        return Err(problem.as_str().into());
+    }
+    fs::create_dir_all(output)?;
+    let mut calls = recording.calls();
+    let mut done = 0;
+    for (number, pass) in passes::passes(recording).iter().enumerate() {
+        let next = pass.calls.end() + 1;
+        for (call, data) in calls.by_ref().take(next - done) {
+            // SAFETY: every pointer passed on is to data that the recording holds or to a local.
+            unsafe { run_call(&context, &objects, call, data) }?;
+        }
+        done = next;
+        for address in &pass.writes {
+            let (resource, shape) = &objects.resources[address];
+            let parts = read(&device, &context, resource, *shape)?;
+            fs::write(
+                output.join(passes::reference_file(number, *address)),
+                parts.concat(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn optional<T: Clone>(
@@ -409,24 +439,11 @@ fn read(
             context.Map(&staging, part, D3D11_MAP_READ, 0, Some(&mut from))?;
             let size = shape.data_size(part, None, from.RowPitch, from.DepthPitch);
             let data = std::slice::from_raw_parts(from.pData.cast::<u8>(), size);
-            parts.push(tight(shape, part, data, from.RowPitch, from.DepthPitch));
+            parts.push(shape.tight(part, data, from.RowPitch, from.DepthPitch));
             context.Unmap(&staging, part);
         }
         Ok(parts)
     }
-}
-
-/// Removes the padding between rows and slices.
-fn tight(shape: Shape, part: u32, data: &[u8], row_pitch: u32, depth_pitch: u32) -> Vec<u8> {
-    let [row, rows, slices] = shape.extent(part, None);
-    let mut out = Vec::with_capacity(row * rows * slices);
-    for slice in 0..slices {
-        for line in 0..rows {
-            let from = slice * depth_pitch as usize + line * row_pitch as usize;
-            out.extend_from_slice(&data[from..from + row]);
-        }
-    }
-    out
 }
 
 fn compare(
@@ -456,13 +473,7 @@ fn compare(
             .zip(read(device, context, resource, *shape)?)
             .enumerate()
         {
-            let recorded = tight(
-                *shape,
-                part as u32,
-                data,
-                recorded.row_pitch,
-                recorded.depth_pitch,
-            );
+            let recorded = shape.tight(part as u32, data, recorded.row_pitch, recorded.depth_pitch);
             total += recorded.len() / unit;
             wrong += recorded
                 .chunks(unit)

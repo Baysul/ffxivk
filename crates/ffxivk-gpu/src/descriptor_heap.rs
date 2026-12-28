@@ -75,6 +75,11 @@ layout!(Properties, size 152, {
     image_descriptor_size @ 80, max_push_data_size @ 120, counts @ 136,
 });
 
+// SAFETY: its pointer is null after the query, so it is plain data.
+unsafe impl Send for Properties {}
+// SAFETY: as above.
+unsafe impl Sync for Properties {}
+
 impl Default for Properties {
     fn default() -> Self {
         Self {
@@ -93,7 +98,7 @@ unsafe impl vk::TaggedStructure for Properties {
 unsafe impl vk::ExtendsPhysicalDeviceProperties2 for Properties {}
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AddressRange {
     pub address: vk::DeviceAddress,
     pub size: vk::DeviceSize,
@@ -370,11 +375,12 @@ impl Device {
         unsafe { (self.write_samplers)(self.device, 1, sampler, &range) }.result()
     }
 
-    /// Writes one sampled image descriptor to `target`.
-    pub fn write_sampled_image(
+    /// Writes the descriptor of a sampled or a storage image to `target`.
+    pub fn write_image(
         &self,
         view: &vk::ImageViewCreateInfo<'_>,
         layout: vk::ImageLayout,
+        kind: vk::DescriptorType,
         target: &mut [u8],
     ) -> ash::prelude::VkResult<()> {
         let image = ImageDescriptorInfo {
@@ -383,11 +389,44 @@ impl Device {
             view,
             layout,
         };
+        // SAFETY: the data is what this kind of descriptor takes.
+        unsafe { self.write_resource(kind, (&raw const image).cast(), target) }
+    }
+
+    /// Writes the descriptor of a uniform or a storage buffer to `target`.
+    pub fn write_buffer(
+        &self,
+        range: AddressRange,
+        kind: vk::DescriptorType,
+        target: &mut [u8],
+    ) -> ash::prelude::VkResult<()> {
+        // SAFETY: the data is what this kind of descriptor takes.
+        unsafe { self.write_resource(kind, (&raw const range).cast(), target) }
+    }
+
+    /// Writes a descriptor that shows nothing. The device needs the feature `nullDescriptor`.
+    pub fn write_empty(
+        &self,
+        kind: vk::DescriptorType,
+        target: &mut [u8],
+    ) -> ash::prelude::VkResult<()> {
+        // SAFETY: null is allowed with that feature.
+        unsafe { self.write_resource(kind, null(), target) }
+    }
+
+    /// # Safety
+    /// `data` is what a descriptor of this kind is made from, or null.
+    unsafe fn write_resource(
+        &self,
+        kind: vk::DescriptorType,
+        data: *const c_void,
+        target: &mut [u8],
+    ) -> ash::prelude::VkResult<()> {
         let info = ResourceDescriptorInfo {
             s_type: structure(1_000_135_002),
             p_next: null(),
-            kind: vk::DescriptorType::SAMPLED_IMAGE,
-            data: (&raw const image).cast(),
+            kind,
+            data,
         };
         let range = HostRange {
             address: target.as_mut_ptr().cast(),
