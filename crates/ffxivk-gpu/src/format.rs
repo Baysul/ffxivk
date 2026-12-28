@@ -30,7 +30,8 @@ const fn with_aspect(format: Format, aspect: ImageAspectFlags) -> ViewFormat {
     }
 }
 
-/// RADV has no 24-bit depth. The game's `D24_UNORM_S8_UINT` becomes this.
+/// RADV has no 24-bit depth, so the game's `D24_UNORM_S8_UINT` becomes this. **It is not what D3D11 asks for**, which rounds
+/// each depth to 24 bits before it compares and stores it. What that changes is in docs/research/frame-replay.md.
 pub const DEPTH_STENCIL: Format = Format::D32_SFLOAT_S8_UINT;
 
 /// The format of an image with this DXGI format. Depth formats are the typeless ones, as the game makes its depth

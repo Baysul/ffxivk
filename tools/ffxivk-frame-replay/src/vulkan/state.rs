@@ -1,15 +1,22 @@
 //! D3D11's descriptions of state objects, turned into Vulkan's. A description is read as 32-bit words, in the order of
-//! the structure in d3d11.h.
+//! the structure in d3d11.h. What the replay does not do is an error, so that it cannot go unnoticed.
 
+use crate::Result;
 use ash::vk;
 
 /// `D3D11_BLEND_DESC`, or null.
-pub fn blend(words: Option<&[u32]>, target: usize) -> vk::PipelineColorBlendAttachmentState {
+pub fn blend(
+    words: Option<&[u32]>,
+    target: usize,
+) -> Result<vk::PipelineColorBlendAttachmentState> {
     const TARGET: usize = 8;
     let Some(words) = words else {
-        return vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        return Ok(vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA));
     };
+    if words[0] != 0 {
+        return Err("alpha to coverage".into());
+    }
     let independent = words[1] != 0;
     let at = 2 + if independent { target * TARGET } else { 0 };
     let [
@@ -25,22 +32,23 @@ pub fn blend(words: Option<&[u32]>, target: usize) -> vk::PipelineColorBlendAtta
     else {
         unreachable!("the slice has {TARGET} words");
     };
-    vk::PipelineColorBlendAttachmentState {
+    Ok(vk::PipelineColorBlendAttachmentState {
         blend_enable: enabled,
-        src_color_blend_factor: factor(source),
-        dst_color_blend_factor: factor(destination),
+        src_color_blend_factor: factor(source)?,
+        dst_color_blend_factor: factor(destination)?,
         color_blend_op: vk::BlendOp::from_raw(operation as i32 - 1),
-        src_alpha_blend_factor: factor(source_alpha),
-        dst_alpha_blend_factor: factor(destination_alpha),
+        src_alpha_blend_factor: factor(source_alpha)?,
+        dst_alpha_blend_factor: factor(destination_alpha)?,
         alpha_blend_op: vk::BlendOp::from_raw(operation_alpha as i32 - 1),
         // The last byte is followed by padding.
         color_write_mask: vk::ColorComponentFlags::from_raw(mask & 0xF),
-    }
+    })
 }
 
-/// `D3D11_BLEND`. The game does not use the constant factor.
-const fn factor(d3d: u32) -> vk::BlendFactor {
-    match d3d {
+/// `D3D11_BLEND`, without the constant factors.
+fn factor(d3d: u32) -> Result<vk::BlendFactor> {
+    Ok(match d3d {
+        1 => vk::BlendFactor::ZERO,
         2 => vk::BlendFactor::ONE,
         3 => vk::BlendFactor::SRC_COLOR,
         4 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
@@ -55,8 +63,8 @@ const fn factor(d3d: u32) -> vk::BlendFactor {
         17 => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
         18 => vk::BlendFactor::SRC1_ALPHA,
         19 => vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
-        _ => vk::BlendFactor::ZERO,
-    }
+        _ => return Err(format!("blend factor {d3d}").into()),
+    })
 }
 
 /// `D3D11_COMPARISON_FUNC` counts from 1, and Vulkan from 0. The order is the same.
@@ -111,17 +119,24 @@ impl Fixed {
         depth: Option<&[u32]>,
         reference: u32,
         target: Option<u32>,
-    ) -> Self {
+    ) -> Result<Self> {
         /// Solid, culls the back, front faces are clockwise, clips.
         const RASTER: [u32; 10] = [3, 3, 0, 0, 0, 0, 1, 0, 0, 0];
         /// Tests with "less" and writes, no stencil.
         const DEPTH: [u32; 13] = [1, 1, 2, 0, 0xFFFF, 1, 1, 1, 8, 1, 1, 1, 8];
         const D24_S8: u32 = 45;
         const D16: u32 = 55;
+        const SOLID: u32 = 3;
         let raster = raster.unwrap_or(&RASTER);
         let depth = depth.unwrap_or(&DEPTH);
+        if raster[0] != SOLID {
+            return Err("wireframe".into());
+        }
+        if raster[9] != 0 {
+            return Err("smooth lines".into());
+        }
         let depth_test = depth[0] != 0 && target.is_some();
-        Self {
+        Ok(Self {
             cull: match raster[1] {
                 2 => vk::CullModeFlags::FRONT,
                 3 => vk::CullModeFlags::BACK,
@@ -142,7 +157,7 @@ impl Fixed {
             stencil_read: depth[4] & 0xFF,
             stencil_write: depth[4] >> 8 & 0xFF,
             stencil_reference: reference,
-        }
+        })
     }
 
     pub fn has_bias(&self) -> bool {
@@ -177,10 +192,18 @@ pub const SAMPLER: [u32; 13] = [
     f32::MAX.to_bits(),
 ];
 
-/// `D3D11_SAMPLER_DESC`. The game's border colours are all transparent black.
-pub fn sampler(words: &[u32]) -> vk::SamplerCreateInfo<'static> {
+/// `D3D11_SAMPLER_DESC`
+pub fn sampler(words: &[u32]) -> Result<vk::SamplerCreateInfo<'static>> {
+    const BORDER: u32 = 4;
     let filter = words[0];
     let has = |bit: u32| filter & bit != 0;
+    if has(0x100) {
+        return Err("a filter that takes the least or the greatest".into());
+    }
+    if words[1..4].contains(&BORDER) && words[7..11].iter().any(|part| f32::from_bits(*part) != 0.0)
+    {
+        return Err("a border colour".into());
+    }
     let linear = |bit| {
         if has(bit) {
             vk::Filter::LINEAR
@@ -197,7 +220,7 @@ pub fn sampler(words: &[u32]) -> vk::SamplerCreateInfo<'static> {
     };
     let float = |at: usize| f32::from_bits(words[at]);
     let is_comparison = has(0x80);
-    vk::SamplerCreateInfo::default()
+    Ok(vk::SamplerCreateInfo::default()
         .min_filter(linear(0x10))
         .mag_filter(linear(0x04))
         .mipmap_mode(if has(0x01) {
@@ -219,7 +242,8 @@ pub fn sampler(words: &[u32]) -> vk::SamplerCreateInfo<'static> {
         })
         .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK)
         .min_lod(float(11))
-        .max_lod(float(12).min(vk::LOD_CLAMP_NONE))
+        // The least level wins if it is above the highest one.
+        .max_lod(float(12).max(float(11)).min(vk::LOD_CLAMP_NONE)))
 }
 
 /// `D3D_PRIMITIVE_TOPOLOGY`, and the control points of a patch.

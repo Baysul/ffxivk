@@ -167,6 +167,12 @@ fn vertices(
                     [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]),
                     _ => unreachable!("an index has 2 or 4 bytes"),
                 })
+                .collect::<Vec<_>>();
+            if !restarts && numbers.contains(&highest) {
+                report.add("the highest index, which D3D11 cuts lists at".into(), place);
+            }
+            let numbers = numbers
+                .into_iter()
                 .filter(|number| !(restarts && *number == highest));
             Some(numbers.fold([u32::MAX, 0], |[least, most], number| {
                 [least.min(number), most.max(number)]

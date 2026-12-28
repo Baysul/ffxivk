@@ -220,8 +220,7 @@ impl Recorder<'_> {
     /// # Safety
     /// As for [`Self::draw`].
     unsafe fn viewport(&self, viewport: [f32; 6], scissor: Option<[i32; 4]>) {
-        /// D3D11's largest viewport, for when there is no scissor rectangle.
-        const LARGEST: u32 = 32767;
+        let scissor = reach(viewport, scissor);
         let [left, top, width, height, nearest, farthest] = viewport;
         // D3D11's vertical axis points up, so the viewport is upside down.
         let viewport = vk::Viewport {
@@ -232,22 +231,6 @@ impl Recorder<'_> {
             min_depth: nearest,
             max_depth: farthest,
         };
-        let scissor = scissor.map_or(
-            vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: vk::Extent2D {
-                    width: LARGEST,
-                    height: LARGEST,
-                },
-            },
-            |[left, top, right, bottom]| vk::Rect2D {
-                offset: vk::Offset2D { x: left, y: top },
-                extent: vk::Extent2D {
-                    width: (right - left).max(0) as u32,
-                    height: (bottom - top).max(0) as u32,
-                },
-            },
-        );
         // SAFETY: the caller guarantees it.
         unsafe {
             self.gpu
@@ -419,4 +402,28 @@ fn copy_region(
             height,
             depth,
         }))
+}
+
+/// The pixels that a draw can reach. D3D11 always cuts off at the viewport, whose edges it rounds down (15.7 in the
+/// specification), and at the scissor rectangle if the draw has one. Drivers round a viewport's edges in their own way,
+/// so it matters for the game's shadow maps, whose viewports start and end between two pixels.
+fn reach(viewport: [f32; 6], scissor: Option<[i32; 4]>) -> vk::Rect2D {
+    let [left, top, width, height, ..] = viewport;
+    let edges = [left, top, left + width, top + height].map(|edge| edge.floor() as i32);
+    let [left, top, right, bottom] = scissor.map_or(edges, |scissor| {
+        [
+            edges[0].max(scissor[0]),
+            edges[1].max(scissor[1]),
+            edges[2].min(scissor[2]),
+            edges[3].min(scissor[3]),
+        ]
+    });
+    let [left, top] = [left.max(0), top.max(0)];
+    vk::Rect2D {
+        offset: vk::Offset2D { x: left, y: top },
+        extent: vk::Extent2D {
+            width: right.saturating_sub(left).max(0) as u32,
+            height: bottom.saturating_sub(top).max(0) as u32,
+        },
+    }
 }

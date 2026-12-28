@@ -24,6 +24,8 @@ const BUFFER_ALIGNMENT: u64 = 256;
 const BIND_SHADER_RESOURCE: u32 = 0x08;
 const BIND_RENDER_TARGET: u32 = 0x20;
 const BIND_DEPTH_STENCIL: u32 = 0x40;
+/// The alpha of such a target would have to count as 1 when it is blended with.
+const B8G8R8X8: u32 = 88;
 const BIND_UNORDERED_ACCESS: u32 = 0x80;
 const MISC_TEXTURE_CUBE: u32 = 0x04;
 
@@ -125,7 +127,7 @@ impl<'gpu> Objects<'gpu> {
             readback: Buffers::new(gpu, Memory::Readback),
         };
         // SAFETY: the info points to nothing.
-        let default = unsafe { objects.heaps.sampler(&state::sampler(&state::SAMPLER)) }?;
+        let default = unsafe { objects.heaps.sampler(&state::sampler(&state::SAMPLER)?) }?;
         objects.samplers.insert(0, default);
         for object in &recording.objects {
             objects
@@ -185,7 +187,7 @@ impl<'gpu> Objects<'gpu> {
             }
             ObjectKind::Sampler => {
                 // SAFETY: the info points to nothing.
-                let sampler = unsafe { self.heaps.sampler(&state::sampler(&words)) }?;
+                let sampler = unsafe { self.heaps.sampler(&state::sampler(&words)?) }?;
                 self.samplers.insert(object.address, sampler);
             }
             ObjectKind::BlendState
@@ -384,6 +386,12 @@ impl<'gpu> Objects<'gpu> {
             (ObjectKind::DepthStencilView, 3) => words[3],
             (_, dimension) => return Err(format!("dimension {dimension}").into()),
         };
+        if object.kind == ObjectKind::DepthStencilView && words[2] != 0 {
+            return Err("a view of depth that forbids writing".into());
+        }
+        if object.kind == ObjectKind::RenderTargetView && words[0] == B8G8R8X8 {
+            return Err("a target without alpha".into());
+        }
         let texture = self
             .textures
             .get(&object.resource)
@@ -754,7 +762,8 @@ impl Texture {
     /// The largest 24-bit number, which stands for a depth of 1.
     const FARTHEST: f32 = 0xFF_FFFF as f32;
 
-    /// The contents as D3D11 has them, in the form that [`Self::copies`] describes. Depth is rounded as DXVK does it.
+    /// The contents as D3D11 has them, in the form that [`Self::copies`] describes. Depth is divided and not multiplied
+    /// with the reciprocal, which is too coarse: every third depth would then be closer to its neighbour.
     fn to_vulkan(&self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.size() as usize);
         let mut rest = data;
@@ -763,9 +772,11 @@ impl Texture {
             rest = after;
             if self.is_packed() {
                 let texels = || part.as_chunks().0.iter().map(|t| u32::from_le_bytes(*t));
-                out.extend(texels().flat_map(|texel| {
-                    ((texel & 0xFF_FFFF) as f32 * (1.0 / Self::FARTHEST)).to_le_bytes()
-                }));
+                out.extend(
+                    texels().flat_map(|texel| {
+                        ((texel & 0xFF_FFFF) as f32 / Self::FARTHEST).to_le_bytes()
+                    }),
+                );
                 out.extend(texels().map(|texel| (texel >> 24) as u8));
             } else {
                 out.extend_from_slice(part);
@@ -778,7 +789,10 @@ impl Texture {
     /// Puts the depths of `held` into `data` where both are the same in 24 bits, or one step apart from rounding. Both are
     /// in the form that [`Self::copies`] describes.
     fn keep_depth(&self, data: &mut [u8], held: &[u8]) {
-        const APART: f32 = 1.5 / Texture::FARTHEST;
+        /// Exact for what [`Texture::to_vulkan`] made out of 24 bits.
+        fn nearest(depth: [u8; 4]) -> u32 {
+            (f32::from_le_bytes(depth) * Texture::FARTHEST).round() as u32
+        }
         let mut start = 0;
         for (_, extent, _) in self.parts() {
             let texels = (extent.width * extent.height) as usize;
@@ -787,11 +801,17 @@ impl Texture {
             let (data, _) = data[depths.clone()].as_chunks_mut();
             let (held, _) = held[depths].as_chunks();
             for (depth, held) in data.iter_mut().zip(held) {
-                if (f32::from_le_bytes(*depth) - f32::from_le_bytes(*held)).abs() < APART {
+                if nearest(*depth).abs_diff(Self::cut_off(*held)) <= 1 {
                     *depth = *held;
                 }
             }
         }
+    }
+
+    /// The 24 bits of a depth, without the rest. D3D11 would round to the nearest, but it is DXVK that made the reference
+    /// to compare with. It holds the same 32-bit depth on this driver, and cuts it off when it is read.
+    fn cut_off(depth: [u8; 4]) -> u32 {
+        (f32::from_le_bytes(depth) * Self::FARTHEST) as u32
     }
 
     /// The reverse of [`Self::to_vulkan`].
@@ -809,8 +829,7 @@ impl Texture {
                 let depths = take(texels * DEPTH_BYTES as usize).as_chunks().0;
                 let stencils = take(texels);
                 out.extend(depths.iter().zip(stencils).flat_map(|(depth, stencil)| {
-                    let depth = (f32::from_le_bytes(*depth) * Self::FARTHEST) as u32;
-                    (depth | u32::from(*stencil) << 24).to_le_bytes()
+                    (Self::cut_off(*depth) | u32::from(*stencil) << 24).to_le_bytes()
                 }));
             } else {
                 out.extend_from_slice(take(bytes as usize));

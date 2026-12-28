@@ -1,4 +1,5 @@
-//! Draws a recorded frame with our own Vulkan code, and compares each pass with what DXVK made of it.
+//! Draws a recorded frame with our own Vulkan code, and compares each pass with what DXVK made of it. That finds
+//! differences. Which of the two is right is up to the rules of D3D11, and DXVK can be wrong.
 
 mod bounds;
 mod compare;

@@ -9,6 +9,8 @@ pub struct Interface {
     pub descriptors: Vec<Descriptor>,
     pub inputs: Vec<Location>,
     pub outputs: Vec<Location>,
+    /// Whether the shader picks the viewport or the layer that it draws to.
+    pub picks_target: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,9 +55,13 @@ enum Type {
 const HEADER: usize = 5;
 const BLOCK: u32 = 2;
 const BUFFER_BLOCK: u32 = 3;
+const BUILT_IN: u32 = 11;
 const LOCATION: u32 = 30;
 const BINDING: u32 = 33;
 const DESCRIPTOR_SET: u32 = 34;
+/// Two of the built-in variables.
+const LAYER: u32 = 9;
+const VIEWPORT_INDEX: u32 = 10;
 const DIM_BUFFER: u32 = 5;
 
 pub fn reflect(module: &[u32]) -> Result<Interface> {
@@ -219,6 +225,8 @@ pub fn reflect(module: &[u32]) -> Result<Interface> {
                 3 => interface.outputs.push(location),
                 _ => {}
             }
+        } else if storage == 3 && matches!(decoration(BUILT_IN), Some(LAYER | VIEWPORT_INDEX)) {
+            interface.picks_target = true;
         }
     }
     for list in [&mut interface.inputs, &mut interface.outputs] {

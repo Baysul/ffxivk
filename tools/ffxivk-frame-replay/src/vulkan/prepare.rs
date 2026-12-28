@@ -9,7 +9,7 @@ use super::{
 use ash::vk;
 use ffxivk_frame::{
     Call, Stage,
-    pairing::{InputLayout, Pairing},
+    pairing::{InputElement, InputLayout, Pairing},
     passes::Pass,
     recording::Recording,
 };
@@ -19,7 +19,11 @@ use ffxivk_gpu::{
     memory::Slice,
     pipeline::{self, Layout, Register, Shader, TARGETS},
 };
-use ffxivk_shaders::{Compiler, signature, spirv};
+use ffxivk_shaders::{
+    Compiler,
+    signature::{self, Input, Kind},
+    spirv,
+};
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -235,7 +239,54 @@ const fn stage_of_set(set: u32, compute: bool) -> usize {
     }
 }
 
-fn compile(recording: &Recording, compiler: &dyn Compiler) -> Result<HashMap<u64, Shader>> {
+/// The inputs of every vertex shader, with whole numbers signed or unsigned like the vertex data. The game's shaders say
+/// signed for both. D3D11 allows that, because the bits are the same, but Vulkan does not.
+fn vertex_inputs(recording: &Recording, pairing: &Pairing) -> Result<HashMap<u64, Vec<Input>>> {
+    let mut all = HashMap::new();
+    for (address, shader) in &recording.shaders {
+        if shader.stage == Stage::Vertex {
+            let inputs = signature::inputs(&shader.dxbc)
+                .ok_or_else(|| format!("{} {}: no inputs", shader.file, shader.index))?;
+            all.insert(*address, inputs);
+        }
+    }
+    let (mut vertex, mut layout) = (0, 0);
+    for (call, _) in recording.calls() {
+        match call {
+            Call::SetShader {
+                stage: Stage::Vertex,
+                shader,
+            } => vertex = *shader,
+            Call::SetInputLayout { layout: set } => layout = *set,
+            Call::ClearState => (vertex, layout) = (0, 0),
+            Call::Draw { .. }
+            | Call::DrawInstanced { .. }
+            | Call::DrawIndexed { .. }
+            | Call::DrawIndexedInstanced { .. } => {
+                let (Some(inputs), Some(layout)) =
+                    (all.get_mut(&vertex), pairing.layouts.get(&layout))
+                else {
+                    continue;
+                };
+                for input in inputs.iter_mut().filter(|input| input.kind != Kind::Float) {
+                    let kind = element(layout, input).map(|element| kind(element.format));
+                    input.kind = kind
+                        .filter(|kind| *kind != Kind::Float)
+                        .unwrap_or(input.kind);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(all)
+}
+
+/// `inputs` are those of [`vertex_inputs`].
+fn compile(
+    recording: &Recording,
+    compiler: &dyn Compiler,
+    inputs: &HashMap<u64, Vec<Input>>,
+) -> Result<HashMap<u64, Shader>> {
     let shaders: Vec<_> = recording.shaders.iter().collect();
     let made = in_parallel(shaders.len(), |index| {
         let (address, shader) = shaders[index];
@@ -247,11 +298,18 @@ fn compile(recording: &Recording, compiler: &dyn Compiler) -> Result<HashMap<u64
             Stage::Pixel => (vk::ShaderStageFlagBits::FRAGMENT, 4),
             Stage::Compute => (vk::ShaderStageFlagBits::COMPUTE, 0),
         };
+        let dxbc = inputs
+            .get(address)
+            .and_then(|inputs| signature::with_kinds(&shader.dxbc, inputs));
         let made = compiler
-            .compile(&shader.dxbc, set)
+            .compile(dxbc.as_ref().unwrap_or(&shader.dxbc), set)
             .and_then(|code| Ok((spirv::reflect(&code)?, code)))
             .map_err(|error| format!("{} {}: {error}", shader.file, shader.index))?;
         let (interface, code) = made;
+        if interface.picks_target {
+            let name = format!("{} {}", shader.file, shader.index);
+            return Err(format!("{name} picks a viewport or a layer"));
+        }
         let shader = Shader {
             stage,
             set,
@@ -295,6 +353,8 @@ fn in_parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T>
 struct Preparation<'a, 'gpu> {
     objects: &'a mut Objects<'gpu>,
     shaders: HashMap<u64, Shader>,
+    /// Of the vertex shaders.
+    inputs: HashMap<u64, Vec<Input>>,
     keys: Numbered<Key>,
     layouts: Vec<Layout>,
     fixed: Numbered<Fixed>,
@@ -311,8 +371,10 @@ pub fn prepare(
     passes: &[Pass],
     compiler: &dyn Compiler,
 ) -> Result<Prepared> {
+    let inputs = vertex_inputs(recording, pairing)?;
     let mut preparation = Preparation {
-        shaders: compile(recording, compiler)?,
+        shaders: compile(recording, compiler, &inputs)?,
+        inputs,
         objects,
         keys: Numbered::new(),
         layouts: Vec::new(),
@@ -334,7 +396,7 @@ pub fn prepare(
             }
         }
     }
-    preparation.make_pipelines(gpu, recording, pairing)?;
+    preparation.make_pipelines(gpu, pairing)?;
     Ok(preparation.out)
 }
 
@@ -400,12 +462,20 @@ impl Preparation<'_, '_> {
                 bound.targets.clone_from(targets);
                 bound.depth = *depth;
             }
-            Call::SetBlendState { state, .. } => bound.blend = *state,
+            Call::SetBlendState {
+                state, sample_mask, ..
+            } => {
+                if *sample_mask != u32::MAX {
+                    return Err("a sample mask".into());
+                }
+                bound.blend = *state;
+            }
             Call::SetDepthStencilState { state, reference } => {
                 bound.depth_state = (*state, *reference);
             }
             Call::SetRasterizerState { state } => bound.raster = *state,
             Call::SetViewports { viewports } => {
+                // The others need a shader that picks one, which `compile` refuses.
                 bound.viewport = viewports.first().copied().unwrap_or_default();
             }
             Call::SetScissors { scissors } => {
@@ -658,7 +728,7 @@ impl Preparation<'_, '_> {
             self.objects.state(bound.depth_state.0),
             bound.depth_state.1,
             depth.map(|depth| depth.dxgi),
-        );
+        )?;
         let scissor = state::scissors(raster).then_some(bound.scissor);
         let pipeline = self.pipeline(key)?;
         let (fixed_number, is_new) = self.fixed.number(fixed);
@@ -751,12 +821,7 @@ impl Preparation<'_, '_> {
         Ok(())
     }
 
-    fn make_pipelines(
-        &mut self,
-        gpu: &Gpu,
-        recording: &Recording,
-        pairing: &Pairing,
-    ) -> Result<()> {
+    fn make_pipelines(&mut self, gpu: &Gpu, pairing: &Pairing) -> Result<()> {
         let mut keys: Vec<_> = self.keys.numbers.iter().collect();
         keys.sort_unstable_by_key(|(_, number)| **number);
         let jobs = keys
@@ -772,7 +837,7 @@ impl Preparation<'_, '_> {
             .collect::<Result<Vec<_>>>()?;
         let made = in_parallel(jobs.len(), |index| {
             let (key, layout, shaders, blend) = &jobs[index];
-            make_pipeline(gpu, recording, pairing, key, layout, shaders, *blend)
+            make_pipeline(gpu, &self.inputs, pairing, key, layout, shaders, *blend)
                 .map_err(|error| error.to_string())
         });
         for made in made {
@@ -784,10 +849,11 @@ impl Preparation<'_, '_> {
     }
 }
 
-/// `shaders` are those of the key, and `blend_state` is the description of its blend state.
+/// `inputs` are those of [`vertex_inputs`], `shaders` are those of the key, and `blend_state` is the description of its
+/// blend state.
 fn make_pipeline(
     gpu: &Gpu,
-    recording: &Recording,
+    inputs: &HashMap<u64, Vec<Input>>,
     pairing: &Pairing,
     key: &Key,
     layout: &Layout,
@@ -814,7 +880,7 @@ fn make_pipeline(
     let (bindings, attributes) = match pairing.layouts.get(input_layout) {
         Some(input_layout) => vertex_input(
             input_layout,
-            &recording.shaders[&addresses[0]].dxbc,
+            inputs.get(&addresses[0]).ok_or("no vertex shader")?,
             interface(vk::ShaderStageFlagBits::VERTEX).ok_or("no vertex shader")?,
         )?,
         None if *input_layout == 0 => (Vec::new(), Vec::new()),
@@ -824,14 +890,14 @@ fn make_pipeline(
         .map_or(&[][..], |interface| &interface.outputs);
     let blend: Vec<_> = (0..colors.len().min(TARGETS))
         .map(|target| {
-            let mut blend = state::blend(blend_state, target);
+            let mut blend = state::blend(blend_state, target)?;
             // What the shader does not write stays as it is.
             if !outputs.iter().any(|out| out.number as usize == target) {
                 blend.color_write_mask = vk::ColorComponentFlags::empty();
             }
-            blend
+            Ok(blend)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let state = pipeline::Graphics {
         shaders,
         bindings: &bindings,
@@ -885,13 +951,29 @@ type VertexInput = (
     Vec<vk::VertexInputAttributeDescription>,
 );
 
+/// The numbers in a vertex attribute of a DXGI format.
+const fn kind(dxgi: u32) -> Kind {
+    match dxgi {
+        3 | 12 | 30 | 36 | 42 | 57 | 62 => Kind::Unsigned,
+        14 | 38 => Kind::Signed,
+        _ => Kind::Float,
+    }
+}
+
+/// The element that an input of a vertex shader reads.
+fn element<'a>(layout: &'a InputLayout, input: &Input) -> Option<&'a InputElement> {
+    layout.elements.iter().find(|element| {
+        element.semantic.0.eq_ignore_ascii_case(&input.semantic)
+            && element.semantic.1 == input.index
+    })
+}
+
 /// Joins the elements of an input layout with the registers of a vertex shader.
 fn vertex_input(
     layout: &InputLayout,
-    dxbc: &[u8],
+    inputs: &[Input],
     interface: &spirv::Interface,
 ) -> Result<VertexInput> {
-    let inputs = signature::inputs(dxbc).ok_or("the vertex shader has no input signature")?;
     let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
     let mut attributes = Vec::new();
     for location in &interface.inputs {
@@ -899,14 +981,15 @@ fn vertex_input(
             .iter()
             .find(|input| input.register == location.number)
             .ok_or("an input without a semantic")?;
-        let element = layout
-            .elements
-            .iter()
-            .find(|element| {
-                element.semantic.0.eq_ignore_ascii_case(&input.semantic)
-                    && element.semantic.1 == input.index
-            })
+        let element = element(layout, input)
             .ok_or_else(|| format!("no element for {}{}", input.semantic, input.index))?;
+        if input.kind != kind(element.format) {
+            return Err(format!(
+                "{:?} numbers for {}{} from vertex format {}",
+                input.kind, input.semantic, input.index, element.format
+            )
+            .into());
+        }
         attributes.push(vk::VertexInputAttributeDescription {
             location: location.number,
             binding: element.stream,
