@@ -10,3 +10,14 @@ obj/
 *.dxbc
 *.shpk
 *.shcd
+
+# Files for coding agents stay local.
+AGENTS.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+.agents/
+.claude/
+.codex/
+.cursor/
+.mcp.json
