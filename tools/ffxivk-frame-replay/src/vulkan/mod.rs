@@ -119,6 +119,7 @@ pub fn run(
                 device::Linking::Optimized
             },
             keeps_depth_bits: options.like_dxvk,
+            most_memory: None,
         },
     )?;
     let table = Table::load(device, recording)?;

@@ -14,6 +14,7 @@ pub mod own;
 pub mod pipelines;
 pub mod query;
 pub mod record;
+pub(crate) mod residency;
 pub mod resource;
 pub mod shader;
 pub mod state;

@@ -347,7 +347,9 @@ impl ID3D11DeviceContext_Impl for ContextObject_Impl {
                         live().check()?;
                         buffer.buffer.renew(&mut state.turn)
                     }
-                    D3D11_MAP_WRITE_NO_OVERWRITE if is_dynamic => buffer.buffer.slice(&state.turn),
+                    D3D11_MAP_WRITE_NO_OVERWRITE if is_dynamic => {
+                        Ok(buffer.buffer.slice(&state.turn))
+                    }
                     D3D11_MAP_READ | D3D11_MAP_WRITE | D3D11_MAP_READ_WRITE
                         if buffer.buffer.is_staging =>
                     {
@@ -355,7 +357,7 @@ impl ID3D11DeviceContext_Impl for ContextObject_Impl {
                         if !state.wait(frame, wait)? {
                             return Err(DXGI_ERROR_WAS_STILL_DRAWING.into());
                         }
-                        buffer.buffer.slice(&state.turn)
+                        Ok(buffer.buffer.slice(&state.turn))
                     }
                     _ => Err("a buffer that the CPU cannot use like this".into()),
                 };

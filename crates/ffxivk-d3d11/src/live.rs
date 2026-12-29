@@ -95,6 +95,16 @@ fn cache_path() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("ffxivk").join("shaders.cache"))
 }
 
+/// How much of the GPU's memory to use at most, if somebody set a limit in MB.
+fn most_memory() -> Option<u64> {
+    let wanted = std::env::var("FFXIVK_VRAM").ok()?;
+    let megabytes = wanted.trim().parse::<u64>().ok().filter(|most| *most > 0);
+    if megabytes.is_none() {
+        log::write(format_args!("FFXIVK_VRAM is no number of MB: {wanted}"));
+    }
+    megabytes?.checked_mul(1 << 20)
+}
+
 /// Starts the renderer on this GPU, for a version of the engine that has shader buffers like this.
 pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
     if LIVE.get().is_some() {
@@ -131,6 +141,7 @@ pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
     log::write(format_args!("drawing on {}", gpu.name));
     let options = Options {
         linking: Linking::FastFirst,
+        most_memory: most_memory(),
         ..Options::default()
     };
     let device = Device::new(gpu, compiler, options)?;
@@ -424,6 +435,9 @@ impl State {
         self.frame = next;
         // SAFETY: the GPU is done with it.
         unsafe { self.builder.next_frame() };
+        self.builder
+            .with(&mut self.turn, &MEMORY, &POINTERS)
+            .settle();
         Ok(())
     }
 

@@ -497,7 +497,7 @@ impl Window {
             unsafe {
                 blit(
                     commands,
-                    (texture.image, from),
+                    (texture.image(), from),
                     (chain.images[index], chain.extent),
                 )
             };

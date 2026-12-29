@@ -248,7 +248,7 @@ fn resource(texture: &Texture, usage: u32, least: Dimensions) -> Result<Resource
     }
     // Our images are always in the layout that Vulkan wants for writing.
     let state = ffx::state::UNORDERED_ACCESS;
-    Ok(Resource::image(texture.image, known, size, usage, state))
+    Ok(Resource::image(texture.image(), known, size, usage, state))
 }
 
 impl Upscaling {

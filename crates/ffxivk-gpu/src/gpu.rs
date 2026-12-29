@@ -25,10 +25,11 @@ const EXTENSIONS: [&CStr; 10] = [
     ext::shader_stencil_export::NAME,
 ];
 
-/// What AMD's upscalers use where the GPU has it. We do not.
-const OPTIONAL: [&CStr; 2] = [
+/// What AMD's upscalers use where the GPU has it, and at the end what says how much memory is left.
+const OPTIONAL: [&CStr; 3] = [
     c"VK_KHR_compute_shader_derivatives",
     khr::cooperative_matrix::NAME,
+    ext::memory_budget::NAME,
 ];
 
 /// The one layout that images are in for as long as they exist. It allows every use, so nobody has to keep track.
@@ -41,6 +42,17 @@ pub enum Memory {
     /// In the CPU's memory, where it can read fast. The GPU reaches it over the bus.
     Cached,
     Device,
+    /// In the CPU's memory, for the GPU to read over the bus. The CPU has nothing to do with it.
+    Remote,
+}
+
+/// How much of the GPU's memory there is, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// What this process has.
+    pub ours: vk::DeviceSize,
+    /// What nobody has.
+    pub free: vk::DeviceSize,
 }
 
 /// RADV samples as D3D11 asks for when the name of the engine contains `DXVK` (`00-radv-defaults.conf` in Mesa). The game
@@ -65,6 +77,7 @@ pub struct Gpu {
     /// Nanoseconds.
     timestamp_period: f32,
     has_derivatives: bool,
+    has_budget: bool,
     depth_bias: ext::depth_bias_control::Device,
     maintenance5: khr::maintenance5::Device,
     /// Vulkan lets one thread at a time use it.
@@ -231,7 +244,7 @@ impl Gpu {
             if let Some(name) = names.iter().find(|name| !has(name)) {
                 return Err(format!("{name:?} is not supported").into());
             }
-            let [has_derivatives, has_matrices] = OPTIONAL.map(has);
+            let [has_derivatives, has_matrices, has_budget] = OPTIONAL.map(has);
             names.extend(OPTIONAL.into_iter().filter(|name| has(name)));
 
             let mut heaps =
@@ -318,6 +331,7 @@ impl Gpu {
                 storage_alignment,
                 timestamp_period,
                 has_derivatives,
+                has_budget,
                 depth_bias: ext::depth_bias_control::Device::load(&instance, &device),
                 maintenance5: khr::maintenance5::Device::load(&instance, &device),
                 queue: Mutex::new(device.get_device_queue(QUEUE_FAMILY, 0)),
@@ -340,17 +354,50 @@ impl Gpu {
     pub fn memory_type(&self, bits: u32, memory: Memory) -> Result<u32> {
         use vk::MemoryPropertyFlags as Flags;
         const MAPPED: u32 = Flags::HOST_VISIBLE.as_raw() | Flags::HOST_COHERENT.as_raw();
-        let wanted = Flags::from_raw(match memory {
-            Memory::Upload => MAPPED | Flags::DEVICE_LOCAL.as_raw(),
-            Memory::Cached => MAPPED | Flags::HOST_CACHED.as_raw(),
-            Memory::Device => Flags::DEVICE_LOCAL.as_raw(),
-        });
-        (0..self.memory.memory_type_count)
-            .find(|index| {
+        const LOCAL: u32 = Flags::DEVICE_LOCAL.as_raw();
+        const CACHED: u32 = Flags::HOST_CACHED.as_raw();
+        let find = |wanted: u32, unwanted: u32| {
+            (0..self.memory.memory_type_count).find(|index| {
                 let flags = self.memory.memory_types[*index as usize].property_flags;
-                bits >> index & 1 != 0 && flags.contains(wanted)
+                bits >> index & 1 != 0
+                    && flags.contains(Flags::from_raw(wanted))
+                    && !flags.intersects(Flags::from_raw(unwanted))
             })
-            .ok_or_else(|| format!("no memory type for {memory:?}").into())
+        };
+        let kind = match memory {
+            Memory::Upload => find(MAPPED | LOCAL, 0),
+            Memory::Cached => find(MAPPED | CACHED, 0),
+            Memory::Device => find(LOCAL, 0),
+            // The GPU reads faster what the CPU does not cache. A software renderer has only one kind of memory.
+            Memory::Remote => find(MAPPED, LOCAL | CACHED)
+                .or_else(|| find(MAPPED, LOCAL))
+                .or_else(|| find(0, 0)),
+        };
+        kind.ok_or_else(|| format!("no memory type for {memory:?}").into())
+    }
+
+    /// How much of the GPU's memory is taken, by us and by all programs. `None` if the driver does not say it. This asks the
+    /// kernel, so it is not for every draw.
+    pub fn room(&self) -> Option<Room> {
+        if !self.has_budget {
+            return None;
+        }
+        let kind = self.memory_type(u32::MAX, Memory::Device).ok()?;
+        let heap = self.memory.memory_types[kind as usize].heap_index as usize;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push(&mut budget);
+        // SAFETY: the device is one of this instance, and has the extension.
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.physical, &mut properties);
+        }
+        // The budget is what we have and what is free, so it says nothing about what the kernel moved out of the way. Then
+        // nothing is free either.
+        let (budget, ours) = (budget.heap_budget[heap], budget.heap_usage[heap]);
+        Some(Room {
+            ours,
+            free: budget.saturating_sub(ours),
+        })
     }
 
     /// Whether textures of this format can do all of this.

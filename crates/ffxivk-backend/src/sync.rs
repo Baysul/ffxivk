@@ -92,10 +92,19 @@ type Number = u64;
 
 /// When a resource was last used in which way.
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
 pub struct Uses {
-    last: [Number; USES],
-    /// The last time that it was written, in any way. Most textures never are.
+    /// The last time that it was written, in any way. Most textures never are. It is next to those of `last` that every draw
+    /// looks at.
     written: Number,
+    last: [Number; USES],
+}
+
+impl Uses {
+    /// The last step that used it in any way. Zero if none did.
+    pub fn latest(&self) -> Number {
+        self.last.into_iter().fold(self.written, Number::max)
+    }
 }
 
 /// A set of uses.
@@ -160,6 +169,11 @@ impl Default for Tracker {
 pub struct Conflict;
 
 impl Tracker {
+    /// The number of the current step.
+    pub const fn step(&self) -> Number {
+        self.step
+    }
+
     /// Notes that the current step uses a resource, and adds what that has to wait for to the step's barrier. After a
     /// conflict, that can be more than it needs, and the resource is as it was.
     pub fn note(&self, uses: &mut Uses, now: Use, barrier: &mut Barrier) -> Result<(), Conflict> {

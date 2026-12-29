@@ -8,9 +8,10 @@ use crate::{
     own::{Kept, Layout},
     pipelines::Pipelines,
     query,
+    residency::{Budget, NEW_BLOCK},
     resource::{
-        Attachment, Buffer, BufferView, Rounding, Shows, Staging, Target, Texture, TextureView,
-        View, unit_quad_winding,
+        Attachment, Buffer, BufferView, Numbered, Rounding, Shows, Staging, Target, Texture,
+        TextureView, View, unit_quad_winding,
     },
     shader::{Checksum, Shader},
     state,
@@ -18,7 +19,7 @@ use crate::{
     turn::Held,
     workers::Workers,
 };
-use ash::vk::{self, TaggedStructure as _};
+use ash::vk::{self, Handle as _, TaggedStructure as _};
 use ffxivk_cmd_ir::{
     description,
     shape::{Shape, mip},
@@ -36,10 +37,15 @@ use ffxivk_shaders::Compiler;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     any::Any,
+    collections::VecDeque,
+    iter,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicI8, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicI8, AtomicU32, AtomicU64, Ordering},
+        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 /// How many frames the GPU can have to work on while the next one is made.
@@ -85,6 +91,69 @@ pub(crate) enum Home {
     Filling,
 }
 
+/// Where images are. Each has its own blocks of memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lodging {
+    /// In the GPU's memory, for textures that [can move](crate::residency).
+    Local,
+    /// In the CPU's memory, for the same ones when there is no room.
+    Remote,
+    /// In the GPU's memory, for those that something draws or writes to. They come and go when the window changes its size.
+    Fixed,
+}
+
+impl Lodging {
+    const ALL: [Self; 3] = [Self::Local, Self::Remote, Self::Fixed];
+
+    const fn memory(self) -> Memory {
+        match self {
+            Self::Local | Self::Fixed => Memory::Device,
+            Self::Remote => Memory::Remote,
+        }
+    }
+}
+
+/// What an image is made from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImageSpec {
+    flags: vk::ImageCreateFlags,
+    kind: vk::ImageType,
+    format: vk::Format,
+    /// Other formats that views can have.
+    family: &'static [vk::Format],
+    extent: vk::Extent3D,
+    mips: u32,
+    layers: u32,
+    usage: vk::ImageUsageFlags,
+}
+
+impl ImageSpec {
+    pub fn with_info<T>(&self, run: impl FnOnce(&vk::ImageCreateInfo<'_>) -> T) -> T {
+        let mut formats = vk::ImageFormatListCreateInfo::default().view_formats(self.family);
+        let mut info = vk::ImageCreateInfo::default();
+        if !self.family.is_empty() {
+            info = info.push(&mut formats);
+        }
+        run(&info
+            .flags(self.flags)
+            .image_type(self.kind)
+            .format(self.format)
+            .extent(self.extent)
+            .mip_levels(self.mips)
+            .array_layers(self.layers)
+            .samples(vk::SampleCountFlagBits::TYPE_1)
+            .usage(self.usage))
+    }
+
+    /// Whether only shaders read it, and copies.
+    const fn can_move(&self) -> bool {
+        let still = vk::ImageUsageFlags::SAMPLED.as_raw()
+            | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+            | vk::ImageUsageFlags::TRANSFER_DST.as_raw();
+        self.usage.as_raw() & !still == 0
+    }
+}
+
 impl Home {
     const ALL: [Self; 5] = [
         Self::Lasting,
@@ -111,8 +180,9 @@ impl Home {
 /// Something that the GPU may still be using.
 pub(crate) enum Garbage {
     Buffer(Home, BufferPiece),
-    /// With whether it is a target.
-    Image(bool, Image),
+    Image(Lodging, Image),
+    /// One that moved away, and had its memory in [`Lodging::Local`] for itself. It counts in [`Device::leaving`].
+    Leaving(Image),
     View(vk::ImageView),
     Descriptor(u32),
     /// Of a [`Query`](crate::query::Query).
@@ -153,6 +223,8 @@ pub struct Options {
     /// Copies of 24-bit depth keep the 32 bits that the GPU has, which is not what D3D11 asks for. DXVK does it on RADV, so
     /// this is for comparing with DXVK.
     pub keeps_depth_bits: bool,
+    /// About how many bytes of the GPU's memory to use at most. `None` for as much as there is.
+    pub most_memory: Option<u64>,
 }
 
 pub struct Device {
@@ -160,9 +232,17 @@ pub struct Device {
     pub(crate) heaps: Heaps,
     /// By [`Home`].
     buffers: [BufferPool; Home::ALL.len()],
-    images: ImagePool,
-    /// The images that something is drawn to. They come and go when the window changes its size.
-    targets: ImagePool,
+    /// By [`Lodging`].
+    images: [ImagePool; Lodging::ALL.len()],
+    pub(crate) budget: Budget,
+    /// The bytes of the GPU's memory that go once the GPU is done with the textures that moved away.
+    pub(crate) leaving: AtomicU64,
+    /// The size of a texture that found no room in [`Lodging::Remote`], for [`Self::clean`]. Zero if there was none.
+    pub(crate) unlodged: AtomicU64,
+    /// The bytes that moved to the CPU's memory and to the GPU's, since somebody asked.
+    pub(crate) moved: [AtomicU64; 2],
+    /// Textures that can move, and that [`residency`](crate::residency) does not know yet.
+    pub(crate) arrivals: Mutex<Vec<Weak<Texture>>>,
     pub(crate) depth_copier: DepthCopier,
     pub(crate) group_counts: GroupCounts,
     pub(crate) light: Converter,
@@ -188,8 +268,10 @@ pub struct Device {
     frame: AtomicU64,
     /// The last frame that the GPU is done with.
     finished: AtomicU64,
-    /// With the frame in which it was thrown away.
-    garbage: Mutex<Vec<(u64, Garbage)>>,
+    /// With the frame in which it was thrown away. The oldest is first.
+    garbage: Mutex<VecDeque<(u64, Garbage)>>,
+    /// Where [`Self::clean`] gets what the GPU is done with.
+    done: OnceLock<Sender<Vec<Garbage>>>,
 }
 
 pub(crate) fn subresources(
@@ -203,13 +285,6 @@ pub(crate) fn subresources(
         base_array_layer: shows.layer,
         layer_count: shows.layers,
     }
-}
-
-/// Whether something is drawn to images with these uses.
-pub(crate) const fn is_target(usage: vk::ImageUsageFlags) -> bool {
-    let targets = vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
-        | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT.as_raw();
-    usage.as_raw() & targets != 0
 }
 
 /// Nothing here is left half done by a panic.
@@ -237,8 +312,12 @@ impl Device {
             checked_groups: Held::default(),
             heaps,
             buffers: Home::ALL.map(|home| BufferPool::new(gpu, home.memory())),
-            images: ImagePool::new(gpu),
-            targets: ImagePool::new(gpu),
+            images: Lodging::ALL.map(|lodging| ImagePool::new(gpu, lodging.memory())),
+            budget: Budget::new(gpu, options.most_memory)?,
+            leaving: AtomicU64::new(0),
+            unlodged: AtomicU64::new(0),
+            moved: Default::default(),
+            arrivals: Mutex::default(),
             pipelines: Pipelines::default(),
             compiler,
             workers: Workers::new(),
@@ -254,23 +333,106 @@ impl Device {
             default_sampler,
             pending: Mutex::new(Pending::default()),
             frame: AtomicU64::new(1),
-            garbage: Mutex::new(Vec::new()),
+            garbage: Mutex::default(),
+            done: OnceLock::new(),
         };
         let device: &'static Self = Box::leak(Box::new(device));
         device.workers.start(device)?;
+        let (done, received) = channel();
+        let (wanted, asked) = sync_channel(1);
+        thread::Builder::new()
+            .name("ffxivk-clean".into())
+            .spawn(move || device.clean(&received, &wanted))?;
+        thread::Builder::new()
+            .name("ffxivk-reserve".into())
+            .spawn(move || {
+                for (size, bytes) in asked {
+                    // Without it, textures stay where they are.
+                    _ = device.images(Lodging::Remote).reserve(size, bytes);
+                }
+            })?;
+        // Nobody else sets it.
+        _ = device.done.set(done);
         Ok(device)
+    }
+
+    /// Frees what the GPU is done with, and keeps an eye on how much memory is left. Both take a while, and the thread that
+    /// finds out that the GPU is done is the one that the game waits for.
+    ///
+    /// `wanted` has another thread find memory of the CPU, for a texture of this size and for this many bytes in all. That can
+    /// take so long that nothing should wait for it.
+    fn clean(&self, done: &Receiver<Vec<Garbage>>, wanted: &SyncSender<(u64, u64)>) {
+        /// The kernel has to be asked for it.
+        const EVERY: Duration = Duration::from_millis(10);
+        /// As much as moves in two frames when there is too little memory.
+        const MUCH: u64 = 128 << 20;
+        let mut asked = Instant::now();
+        while let Ok(first) = done.recv() {
+            for garbage in iter::once(first).chain(done.try_iter()).flatten() {
+                // SAFETY: `finished` only sends what the GPU is done with, in the order in which it was thrown away.
+                unsafe { self.free(garbage) };
+            }
+            if asked.elapsed() < EVERY {
+                continue;
+            }
+            self.budget.ask(self.gpu);
+            let size = self.unlodged.swap(0, Ordering::Relaxed);
+            let is_short = self.budget.missing() > 0;
+            let has_remote = self.images(Lodging::Remote).has_images();
+            if size != 0 || self.budget.is_tight() || has_remote {
+                let bytes = if is_short { MUCH } else { 1 };
+                if wanted.try_send((size.max(1), bytes)).is_err() {
+                    // It is still busy.
+                    self.unlodged.fetch_max(size, Ordering::Relaxed);
+                }
+            }
+            asked = Instant::now();
+        }
     }
 
     pub(crate) const fn pool(&self, home: Home) -> &BufferPool {
         &self.buffers[home as usize]
     }
 
-    const fn images(&self, are_targets: bool) -> &ImagePool {
-        if are_targets {
-            &self.targets
-        } else {
-            &self.images
+    pub(crate) const fn images(&self, lodging: Lodging) -> &ImagePool {
+        &self.images[lodging as usize]
+    }
+
+    /// A new image where there is room for it.
+    fn image(&self, spec: &ImageSpec, bytes: u64) -> Result<(Lodging, Image)> {
+        let create = |lodging| {
+            let image = spec.with_info(|info| self.images(lodging).create(info))?;
+            Ok((lodging, image))
+        };
+        if !spec.can_move() {
+            return create(Lodging::Fixed);
         }
+        let local = self.images(Lodging::Local);
+        if let Some(image) = spec.with_info(|info| local.create_in_place(info))? {
+            return Ok((Lodging::Local, image));
+        }
+        let new = bytes.max(NEW_BLOCK);
+        if !self.budget.has_room(new)
+            && let Ok(remote) = create(Lodging::Remote)
+        {
+            return Ok(remote);
+        }
+        self.budget.took(new);
+        create(Lodging::Local)
+    }
+
+    /// Lets others use a texture that is complete. From now on, it can move to where there is room for it.
+    pub fn share(&self, texture: Texture) -> Arc<Texture> {
+        let texture = Arc::new(texture);
+        if texture.spec.can_move() {
+            lock(&self.arrivals).push(Arc::downgrade(&texture));
+        }
+        texture
+    }
+
+    /// Has an image get its layout in front of the current frame.
+    pub(crate) fn expect(&self, image: vk::Image, aspects: vk::ImageAspectFlags) {
+        lock(&self.pending).images.push((image, aspects));
     }
 
     /// Waits until every shader and pipeline that was asked for is compiled.
@@ -281,8 +443,10 @@ impl Device {
     pub(crate) fn discard(&self, garbage: impl IntoIterator<Item = Garbage>) {
         let mut garbage = garbage.into_iter().peekable();
         if garbage.peek().is_some() {
+            let mut all = lock(&self.garbage);
+            // With the lock, so that they are in order.
             let frame = self.current();
-            lock(&self.garbage).extend(garbage.map(|garbage| (frame, garbage)));
+            all.extend(garbage.map(|garbage| (frame, garbage)));
         }
     }
 
@@ -297,8 +461,22 @@ impl Device {
             let homes = Home::ALL.into_iter().filter(|home| home.memory() == memory);
             homes.map(|home| self.pool(home).size()).sum()
         };
-        let images = self.images.size() + self.targets.size();
+        let images = self.images(Lodging::Local).size() + self.images(Lodging::Fixed).size();
         [buffers(Memory::Upload), images, buffers(Memory::Cached)]
+    }
+
+    /// How many bytes there are for textures that the GPU reads over the bus, and how many of the GPU's memory are free, if
+    /// the driver says that.
+    pub fn overflow(&self) -> (u64, Option<u64>) {
+        let free = Some(self.budget.free()).filter(|free| *free != u64::MAX);
+        (self.images(Lodging::Remote).size(), free)
+    }
+
+    /// How many bytes of textures moved out of the GPU's memory and into it since the last time.
+    pub fn take_moved(&self) -> [u64; 2] {
+        self.moved
+            .each_ref()
+            .map(|moved| moved.swap(0, Ordering::Relaxed))
     }
 
     /// Whether the GPU is done with everything that this frame used.
@@ -322,21 +500,51 @@ impl Device {
     /// The GPU is done with this frame and all before it.
     pub unsafe fn finished(&self, frame: u64) {
         self.finished.fetch_max(frame, Ordering::AcqRel);
-        let done: Vec<_> = lock(&self.garbage)
-            .extract_if(.., |(thrown_away, _)| *thrown_away <= frame)
-            .collect();
-        for (_, garbage) in done {
+        let done: Vec<_> = {
+            let mut garbage = lock(&self.garbage);
+            let done = garbage.iter().take_while(|(since, _)| *since <= frame);
+            let count = done.count();
+            garbage.drain(..count).map(|(_, garbage)| garbage).collect()
+        };
+        // What the others are can depend on the thread that lets go of them. They can throw away more, so nothing is locked.
+        let (others, done): (Vec<_>, Vec<_>) = done
+            .into_iter()
+            .partition(|garbage| matches!(garbage, Garbage::Other(_)));
+        drop(others);
+        let sent = match self.done.get() {
+            Some(cleaner) => cleaner.send(done).map_err(|unsent| unsent.0),
+            None => Err(done),
+        };
+        for garbage in sent.err().into_iter().flatten() {
             // SAFETY: the caller guarantees that the GPU is done with it. Whatever used it was thrown away before it, or at
             // the same time.
-            unsafe {
-                match garbage {
-                    Garbage::Buffer(home, piece) => self.pool(home).give_back(piece),
-                    Garbage::Image(is_target, image) => self.images(is_target).destroy(image),
-                    Garbage::View(view) => self.gpu.device().destroy_image_view(view, None),
-                    Garbage::Descriptor(number) => self.heaps.give_back(number),
-                    Garbage::Answer(kind, number) => self.queries.give_back(kind, number),
-                    Garbage::Other(_) => {}
+            unsafe { self.free(garbage) };
+        }
+    }
+
+    /// # Safety
+    /// The GPU is done with it, and with whatever used it.
+    unsafe fn free(&self, garbage: Garbage) {
+        // SAFETY: the caller guarantees it, and each thing came from where it goes back to.
+        unsafe {
+            match garbage {
+                Garbage::Buffer(home, piece) => self.pool(home).give_back(piece),
+                Garbage::Image(lodging, image) => {
+                    let gone = self.images(lodging).destroy(image);
+                    if lodging != Lodging::Remote {
+                        self.budget.gave_back(gone);
+                    }
                 }
+                Garbage::Leaving(image) => {
+                    let size = image.size();
+                    self.budget
+                        .gave_back(self.images(Lodging::Local).destroy(image));
+                    self.leaving.fetch_sub(size, Ordering::Relaxed);
+                }
+                Garbage::View(view) => self.gpu.device().destroy_image_view(view, None),
+                Garbage::Descriptor(number) => self.heaps.give_back(number),
+                Garbage::Answer(kind, number) => self.queries.give_back(kind, number),
+                Garbage::Other(_) => {}
             }
         }
     }
@@ -350,7 +558,17 @@ impl Device {
         // With the lock, nothing can be made in the old frame and get its layout in the new one. It could be gone by then.
         let mut pending = lock(&self.pending);
         let Pending { images, copies } = std::mem::take(&mut *pending);
+        let mut garbage = lock(&self.garbage);
         let frame = self.frame.fetch_add(1, Ordering::AcqRel);
+        let copies: Vec<_> = copies
+            .into_iter()
+            .map(|(image, home, piece, regions)| {
+                let slice = piece.slice;
+                garbage.push_back((frame, Garbage::Buffer(home, piece)));
+                (image, slice, regions)
+            })
+            .collect();
+        drop(garbage);
         drop(pending);
         let barriers: Vec<_> = images
             .iter()
@@ -377,12 +595,12 @@ impl Device {
                 self.gpu.device().cmd_pipeline_barrier2(commands, &info);
             }
             let mut untouched: FxHashSet<_> = images.iter().map(|(image, _)| *image).collect();
-            for (image, _, piece, regions) in &copies {
+            for (image, slice, regions) in &copies {
                 if !untouched.remove(image) {
                     self.gpu.full_barrier(commands);
                 }
                 let info = vk::CopyBufferToImageInfo2::default()
-                    .src_buffer(piece.slice.buffer)
+                    .src_buffer(slice.buffer)
                     .dst_image(*image)
                     .dst_image_layout(LAYOUT)
                     .regions(regions);
@@ -392,10 +610,6 @@ impl Device {
                 self.gpu.full_barrier(commands);
             }
         }
-        let used = copies
-            .into_iter()
-            .map(|(_, home, piece, _)| (frame, Garbage::Buffer(home, piece)));
-        lock(&self.garbage).extend(used);
         frame
     }
 
@@ -411,18 +625,18 @@ impl Device {
     /// The same, with data in the form that [`Texture::copies`] describes.
     pub fn fill_with(&self, texture: &Texture, data: &[u8]) -> Result<()> {
         let size = data.len() as u64;
-        let (home, piece) = match self.pool(Home::Filling).take(size) {
-            Ok(piece) => (Home::Filling, piece),
-            // Under VRAM pressure, fall back to cached host memory instead of dropping the texture.
-            Err(_) => (
-                Home::ChangingCached,
-                self.pool(Home::ChangingCached).take(size)?,
-            ),
+        // When there is little of the GPU's memory left, it is better used for the texture itself.
+        let homes = if self.budget.has_room(NEW_BLOCK.max(size)) {
+            [Home::Filling, Home::ChangingCached]
+        } else {
+            [Home::ChangingCached, Home::Filling]
         };
+        let take = |home| Ok::<_, Box<dyn std::error::Error>>((home, self.pool(home).take(size)?));
+        let (home, piece) = take(homes[0]).or_else(|_| take(homes[1]))?;
         let slice = piece.slice;
         // SAFETY: the piece is new.
         unsafe { slice.write(data) };
-        let copy = (texture.image, home, piece, texture.copies(slice.offset));
+        let copy = (texture.image(), home, piece, texture.copies(slice.offset));
         lock(&self.pending).copies.push(copy);
         Ok(())
     }
@@ -508,6 +722,7 @@ impl Device {
             is_unordered,
             is_staging: usage == USAGE_STAGING,
             used: Held::default(),
+            slice: Held::new(piece.slice),
             place: Held::new(Some(piece)),
             spent: Held::default(),
             constants: Held::default(),
@@ -593,32 +808,32 @@ impl Device {
             // Targets show slices of it.
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
-        let mut formats = vk::ImageFormatListCreateInfo::default().view_formats(family);
-        let mut info = vk::ImageCreateInfo::default();
         if !family.is_empty() {
             // Not every one of the formats has to allow every use.
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
-            info = info.push(&mut formats);
         }
-        let held = self.images(is_target(usage)).create(
-            &info
-                .flags(flags)
-                .image_type(kind)
-                .format(format)
-                .extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth,
-                })
-                .mip_levels(mips)
-                .array_layers(layers)
-                .samples(vk::SampleCountFlagBits::TYPE_1)
-                .usage(usage),
-        )?;
+        let spec = ImageSpec {
+            flags,
+            kind,
+            format,
+            family,
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth,
+            },
+            mips,
+            layers,
+            usage,
+        };
+        let held = self.image(&spec, shape.bytes())?;
         let mut texture = Texture {
+            generation: AtomicU32::new(0),
+            uses: Held::default(),
             device: self,
-            image: held.image,
-            held: Some(held),
+            image: AtomicU64::new(held.1.image.as_raw()),
+            held: Mutex::new(Some(held)),
+            spec,
             shape,
             format,
             family,
@@ -627,16 +842,14 @@ impl Device {
             is_depth,
             usage,
             rounds: Rounding::Nothing,
-            uses: Held::default(),
         };
-        lock(&self.pending)
-            .images
-            .push((texture.image, texture.aspects()));
+        self.expect(texture.image(), texture.aspects());
         if can_round && !self.options.keeps_depth_bits {
             let part = |dxgi| {
                 let kind = vk::DescriptorType::SAMPLED_IMAGE;
                 let view = vk::ImageViewType::TYPE_2D;
-                self.descriptor(&texture, dxgi, view, Shows::part(0, 0), kind)
+                let shown = self.descriptor(&texture, dxgi, view, Shows::part(0, 0), kind);
+                shown.map(|shown| shown.number)
             };
             let depth = part(DEPTH_PART)?;
             let stencil = part(STENCIL_PART);
@@ -701,7 +914,7 @@ impl Device {
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()
             .push(&mut usage)
-            .image(texture.image)
+            .image(texture.image())
             .view_type(if shows.layers == 1 {
                 vk::ImageViewType::TYPE_2D
             } else {
@@ -713,14 +926,14 @@ impl Device {
         Ok(unsafe { self.gpu.device().create_image_view(&info, None) }?)
     }
 
-    fn descriptor(
+    pub(crate) fn descriptor(
         &self,
         texture: &Texture,
         dxgi: u32,
         view_type: vk::ImageViewType,
         shows: Shows,
         kind: vk::DescriptorType,
-    ) -> Result<u32> {
+    ) -> Result<Numbered> {
         use vk::ImageViewType as Shown;
         let shows = texture.shown(shows, false)?;
         let fits = match view_type {
@@ -746,16 +959,22 @@ impl Device {
             return Err(format!("a view of {:?} for {usage:?}", texture.format).into());
         }
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        // Until the descriptor is there, the texture must not move.
+        let _held = lock(&texture.held);
         let info = vk::ImageViewCreateInfo::default()
             .push(&mut usage)
-            .image(texture.image)
+            .image(texture.image())
             .view_type(view_type)
             .format(view.format)
             .components(view.components)
             .subresource_range(subresources(view.aspect, shows));
-        // SAFETY: views hold on to their texture, so the image lives as long as the descriptor. The callers name a kind
-        // that is for images.
-        unsafe { self.heaps.image(&info, kind) }
+        // SAFETY: views hold on to their texture, so the image lives as long as the descriptor. If the texture moves, nobody
+        // uses the descriptor any more. The callers name a kind that is for images.
+        let number = unsafe { self.heaps.image(&info, kind) }?;
+        Ok(Numbered {
+            number,
+            generation: texture.generation.load(Ordering::Relaxed),
+        })
     }
 
     fn texture_view(
@@ -767,7 +986,8 @@ impl Device {
         kind: vk::DescriptorType,
     ) -> Result<View> {
         Ok(View::Texture(TextureView {
-            number: self.descriptor(texture, dxgi, view, shows, kind)?,
+            shown: Held::new(self.descriptor(texture, dxgi, view, shows, kind)?),
+            dxgi,
             shows: texture.shown(shows, false)?,
             texture: texture.clone(),
             kind,

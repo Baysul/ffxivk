@@ -3,11 +3,11 @@
 use crate::{
     Device, Result,
     contents::{Depth24, pack},
-    device::{Garbage, Home, is_target},
+    device::{Garbage, Home, ImageSpec, Lodging, lock},
     sync::Uses,
     turn::{Held, Turn},
 };
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use ffxivk_cmd_ir::shape::{Shape, mip};
 use ffxivk_gpu::{
     format,
@@ -17,8 +17,8 @@ use ffxivk_gpu::{
 use std::{
     collections::VecDeque,
     sync::{
-        Arc,
-        atomic::{AtomicI8, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicI8, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -53,16 +53,22 @@ pub(crate) fn unit_quad_winding(data: &[u8]) -> i8 {
     }
 }
 
-/// `ID3D11Buffer`
+/// `ID3D11Buffer`. What every draw with it reads comes first and shares a cache line, because most of the time of a draw goes
+/// into waiting for memory.
+#[repr(C, align(64))]
 pub struct Buffer {
+    /// Whether the GPU writes to it, so that it has to stay where it is, and draws that read it have to wait. It is so from
+    /// the start if shaders can write to it, and otherwise from the first copy to it on.
+    pub(crate) is_written: Held<bool>,
+    /// The descriptor that shows all of it as constants.
+    pub(crate) constants: Held<Option<Shown>>,
+    /// The slice of `place`.
+    pub(crate) slice: Held<Slice>,
     pub(crate) device: &'static Device,
     pub(crate) home: Home,
     pub size: u32,
     /// Bytes of an element, for structured buffers.
     pub(crate) stride: u32,
-    /// Whether the GPU writes to it, so that it has to stay where it is, and draws that read it have to wait. It is so from
-    /// the start if shaders can write to it, and otherwise from the first copy to it on.
-    pub(crate) is_written: Held<bool>,
     /// Whether shaders can write to it.
     pub(crate) is_unordered: bool,
     /// Whether only the CPU uses it, and copies (`D3D11_USAGE_STAGING`). It stays where it is, too.
@@ -75,8 +81,6 @@ pub struct Buffer {
     /// Earlier places with the last frame that can use them, the oldest first. Buffers that change in each frame go around in
     /// them.
     pub(crate) spent: Held<VecDeque<(u64, BufferPiece)>>,
-    /// The descriptor that shows all of it as constants.
-    pub(crate) constants: Held<Option<Shown>>,
     pub(crate) uses: Held<Uses>,
     /// Non-zero if this immutable buffer starts with a `[0, 1] x [0, 1]` quad strip (`[x, y, u, v]`): `-1` CCW, `1` CW.
     pub(crate) unit_quad: AtomicI8,
@@ -91,9 +95,8 @@ pub struct Shown {
 }
 
 impl Buffer {
-    pub fn slice(&self, turn: &Turn) -> Result<Slice> {
-        let place = self.place.get(turn).as_ref();
-        Ok(place.ok_or("a buffer without a place")?.slice)
+    pub fn slice(&self, turn: &Turn) -> Slice {
+        *self.slice.get(turn)
     }
 
     /// Non-zero if this buffer still holds its initial `[0, 1] x [0, 1]` quad strip (`-1` CCW, `1` CW in screen space).
@@ -116,6 +119,7 @@ impl Buffer {
             None => self.device.pool(self.home).take(u64::from(self.size))?,
         };
         let slice = piece.slice;
+        *self.slice.get_mut(turn) = slice;
         let old = self.place.get_mut(turn).replace(piece);
         // If there was a copy to it, that went to the old place.
         *self.is_written.get_mut(turn) = false;
@@ -146,7 +150,7 @@ impl Buffer {
 
     /// Replaces a part of the contents. The rest comes from where they were, which is slow.
     pub(crate) fn replace_part(&self, turn: &mut Turn, start: u32, data: &[u8]) -> Result<()> {
-        let old = self.slice(turn)?;
+        let old = self.slice(turn);
         let new = self.renew(turn)?;
         // SAFETY: the GPU never wrote to the old place, which stays until the GPU is done with this frame. The new one is
         // new, distinct, and of the same size.
@@ -174,7 +178,7 @@ impl Buffer {
 
     /// The number of the descriptor that shows it as constants.
     pub(crate) fn constants(&self, turn: &mut Turn) -> Result<u32> {
-        let slice = self.slice(turn)?;
+        let slice = self.slice(turn);
         let whole = vk::DeviceAddressRangeEXT {
             address: slice.address,
             size: slice.size,
@@ -275,12 +279,19 @@ impl Drop for Staging {
     }
 }
 
-/// `ID3D11Texture1D`, `ID3D11Texture2D` or `ID3D11Texture3D`
+/// `ID3D11Texture1D`, `ID3D11Texture2D` or `ID3D11Texture3D`. What every draw with it reads comes first, as for [`Buffer`].
+#[repr(C, align(64))]
 pub struct Texture {
+    /// Counts how often it [moved](crate::residency) to another image. Descriptors from before show the old one.
+    pub(crate) generation: AtomicU32,
+    pub(crate) uses: Held<Uses>,
     pub(crate) device: &'static Device,
-    /// `None` when it is about to go.
-    pub(crate) held: Option<Image>,
-    pub image: vk::Image,
+    /// `None` when it is about to go. This and the two above it change together, in the holder's turn. Whoever has no turn needs
+    /// the lock to read them.
+    pub(crate) held: Mutex<Option<(Lodging, Image)>>,
+    /// A `vk::Image`.
+    pub(crate) image: AtomicU64,
+    pub(crate) spec: ImageSpec,
     pub shape: Shape,
     pub(crate) format: vk::Format,
     /// Other formats that views can have, if D3D11 left the format open.
@@ -292,7 +303,17 @@ pub struct Texture {
     pub(crate) is_depth: bool,
     pub(crate) usage: vk::ImageUsageFlags,
     pub(crate) rounds: Rounding,
-    pub(crate) uses: Held<Uses>,
+}
+
+/// Where the image of a texture is.
+pub(crate) struct Place {
+    pub lodging: Lodging,
+    pub size: u64,
+    pub needs: vk::MemoryRequirements,
+    /// Whether nothing else is in its block of memory.
+    pub is_alone: bool,
+    /// Whether that block is to be given back.
+    pub is_closing: bool,
 }
 
 /// What a texture has for [rounded copies](ffxivk_gpu::depth_copy) of 24-bit depth.
@@ -306,6 +327,35 @@ pub(crate) enum Rounding {
 }
 
 impl Texture {
+    /// It can be another one in the next frame.
+    pub fn image(&self) -> vk::Image {
+        vk::Image::from_raw(self.image.load(Ordering::Relaxed))
+    }
+
+    /// `can_close` is whether any block of memory can be one that is to be given back.
+    pub(crate) fn place(&self, can_close: bool) -> Option<Place> {
+        let held = lock(&self.held);
+        let (lodging, image) = held.as_ref()?;
+        Some(Place {
+            lodging: *lodging,
+            size: image.size(),
+            needs: image.needs(),
+            is_alone: image.is_alone(),
+            is_closing: can_close
+                && *lodging == Lodging::Local
+                && self.device.images(*lodging).is_closing(image),
+        })
+    }
+
+    /// Puts another image with the same contents in the place of the one that it has, and returns that. This is only for the
+    /// holder of the turn.
+    pub(crate) fn replace_image(&self, lodging: Lodging, image: Image) -> Option<(Lodging, Image)> {
+        let mut held = lock(&self.held);
+        self.image.store(image.image.as_raw(), Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        held.replace((lodging, image))
+    }
+
     pub const fn format(&self) -> vk::Format {
         self.format
     }
@@ -431,8 +481,8 @@ impl Drop for Texture {
         self.device.discard(view.map(Garbage::View));
         self.device
             .discard(parts.into_iter().flatten().map(Garbage::Descriptor));
-        let image = self.held.take();
-        let image = image.map(|image| Garbage::Image(is_target(self.usage), image));
+        let image = lock(&self.held).take();
+        let image = image.map(|(lodging, image)| Garbage::Image(lodging, image));
         self.device.discard(image);
     }
 }
@@ -443,9 +493,18 @@ pub enum View {
     Buffer(BufferView),
 }
 
+/// A descriptor of a texture, and the generation of the texture that it shows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Numbered {
+    pub number: u32,
+    pub generation: u32,
+}
+
 pub struct TextureView {
     pub(crate) texture: Arc<Texture>,
-    pub(crate) number: u32,
+    pub(crate) shown: Held<Numbered>,
+    /// The DXGI format of the view.
+    pub(crate) dxgi: u32,
     /// What the descriptor is.
     pub(crate) kind: vk::DescriptorType,
     pub(crate) view: vk::ImageViewType,
@@ -493,10 +552,27 @@ impl View {
     }
 }
 
+impl TextureView {
+    /// The number of the descriptor. If the texture moved since the last time, it is a new one.
+    pub(crate) fn number(&self, turn: &mut Turn) -> Result<u32> {
+        let generation = self.texture.generation.load(Ordering::Relaxed);
+        let shown = self.shown.get_mut(turn);
+        if shown.generation != generation {
+            let device = self.texture.device;
+            let new =
+                device.descriptor(&self.texture, self.dxgi, self.view, self.shows, self.kind)?;
+            let old = std::mem::replace(shown, new);
+            device.discard([Garbage::Descriptor(old.number)]);
+        }
+        Ok(shown.number)
+    }
+}
+
 impl Drop for TextureView {
     fn drop(&mut self) {
         let device = self.texture.device;
-        device.discard([Garbage::Descriptor(self.number)]);
+        let number = self.shown.alone().number;
+        device.discard([Garbage::Descriptor(number)]);
     }
 }
 
@@ -511,7 +587,7 @@ pub struct BufferView {
 impl BufferView {
     /// The number of the descriptor.
     pub(crate) fn number(&self, turn: &mut Turn) -> Result<u32> {
-        let slice = self.buffer.slice(turn)?;
+        let slice = self.buffer.slice(turn);
         let kind = vk::DescriptorType::STORAGE_BUFFER;
         let size = self.size.min(slice.size.saturating_sub(self.first));
         if size == 0 {

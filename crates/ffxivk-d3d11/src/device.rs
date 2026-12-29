@@ -169,7 +169,7 @@ unsafe fn texture(
         if let Some(data) = unsafe { initial(texture.shape, data) }? {
             device.fill(&texture, &data)?;
         }
-        Ok(Body::Image(Arc::new(texture)))
+        Ok(Body::Image(device.share(texture)))
     };
     let made = make().inspect_err(|error| _ = live().is_loss(&**error));
     or_log(&format!("a texture {dimension:?} {words:?}"), made).unwrap_or(Body::Nothing)

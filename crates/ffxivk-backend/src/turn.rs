@@ -19,6 +19,7 @@ impl Turn {
 
 /// Something that only changes in the holder's [`Turn`].
 #[derive(Default)]
+#[repr(transparent)]
 pub struct Held<T>(UnsafeCell<T>);
 
 // SAFETY: sharing it gives access only together with the turn. A shared turn gives shared references, for which `T` has to
@@ -38,6 +39,11 @@ impl<T> Held<T> {
     pub fn get_mut<'a>(&'a self, _: &'a mut Turn) -> &'a mut T {
         // SAFETY: every other reference borrows the only turn, so there is none now.
         unsafe { &mut *self.0.get() }
+    }
+
+    /// Nobody else can have a reference while there is an exclusive one.
+    pub const fn alone(&mut self) -> &mut T {
+        self.0.get_mut()
     }
 
     pub fn into_inner(self) -> T {

@@ -93,8 +93,12 @@ impl Times {
             let count = self.frames.len() as u32;
             let frames = f64::from(count);
             let [buffers, textures, cpu] = self.device.memory().map(|bytes| bytes >> 20);
+            let (remote, free) = self.device.overflow();
+            let remote = remote >> 20;
+            let [out, back] = self.device.take_moved().map(|bytes| bytes >> 10);
+            let free = free.map_or("unknown".into(), |free| (free >> 20).to_string());
             log::write(format_args!(
-                "{count} frames, in ms for each: {}, all {:.3}; MB of buffers {buffers}, textures {textures}, CPU {cpu}",
+                "{count} frames, in ms for each: {}, all {:.3}; MB of buffers {buffers}, textures {textures}, CPU {cpu}, textures over the bus {remote}, free {free}; KB moved out {out}, in {back}",
                 list(self.parts.map(|time| time / count)),
                 milliseconds(elapsed) / frames,
             ));

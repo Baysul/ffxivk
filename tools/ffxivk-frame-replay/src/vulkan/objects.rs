@@ -207,7 +207,7 @@ impl<'a> Access<'a> {
 
     fn buffer(&self, address: u64) -> Result<Option<Slice>> {
         let buffer = self.table.buffers.get(&address);
-        buffer.map(|buffer| buffer.slice(self.turn)).transpose()
+        Ok(buffer.map(|buffer| buffer.slice(self.turn)))
     }
 
     fn texture(&self, address: u64) -> Result<&'a Texture> {
@@ -253,7 +253,7 @@ impl<'a> Access<'a> {
             let slice = self.staging.take(data.len() as u64, ALIGNMENT)?;
             // SAFETY: as above.
             unsafe { slice.write(&data) };
-            copies.push((texture.image, slice, texture.copies(slice.offset)));
+            copies.push((texture.image(), slice, texture.copies(slice.offset)));
         }
         if copies.is_empty() {
             return Ok(());
@@ -312,7 +312,7 @@ impl<'a> Access<'a> {
                     if let Some(texture) = texture {
                         let regions = texture.copies(to.offset);
                         let info = vk::CopyImageToBufferInfo2::default()
-                            .src_image(texture.image)
+                            .src_image(texture.image())
                             .src_image_layout(LAYOUT)
                             .dst_buffer(to.buffer)
                             .regions(&regions);

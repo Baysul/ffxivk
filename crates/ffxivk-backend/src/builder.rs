@@ -7,6 +7,7 @@ use crate::{
     own::{Layout, Own, States},
     pipelines::{BlendKey, Key, OutputKey, Pipeline, Pipelines, PlacedProgram},
     query::{self, Answer, Kind, Query},
+    residency::Residency,
     resource::{Buffer, Part, Rounding, Shows, Staging, Target, Texture, TextureView, View},
     shader::{Program, Shader, VertexInput},
     state::{self, Fixed},
@@ -96,8 +97,9 @@ const CONSTANT_ALIGNMENT: u64 = 64;
 
 /// Builds frames, one after the other. Each can be built in parts: [`Self::with`] goes on where the last call ended.
 pub struct Builder {
-    device: &'static Device,
-    tracker: Tracker,
+    pub(crate) device: &'static Device,
+    pub(crate) tracker: Tracker,
+    pub(crate) residency: Residency,
     inputs: FxHashMap<InputKey, &'static VertexInput>,
     /// The same, by the addresses of the shader and of the [`Layout`].
     laid_out: FxHashMap<(usize, usize), &'static VertexInput>,
@@ -110,7 +112,7 @@ pub struct Builder {
     /// The one of the frame that is being built.
     room: usize,
     /// What was built since the last [`Self::take`].
-    frame: Frame,
+    pub(crate) frame: Frame,
     /// Where each state is in [`Frame::fixed`].
     fixed: FxHashMap<Fixed, usize>,
     seen: Seen,
@@ -158,6 +160,7 @@ impl Builder {
         Self {
             device,
             tracker: Tracker::default(),
+            residency: Residency::default(),
             inputs: FxHashMap::default(),
             laid_out: FxHashMap::default(),
             graphics: FxHashMap::default(),
@@ -279,7 +282,7 @@ impl Builder {
     }
 
     /// Lets nothing be added to the last step.
-    fn end_step(&mut self) {
+    pub(crate) fn end_step(&mut self) {
         if let Some(step) = self.frame.steps.last_mut()
             && !step.is_done
         {
@@ -289,7 +292,7 @@ impl Builder {
     }
 
     /// Adds a step that is complete.
-    fn step(&mut self, barrier: Barrier, work: Work) {
+    pub(crate) fn step(&mut self, barrier: Barrier, work: Work) {
         self.frame.steps.push(Step {
             barrier,
             work,
@@ -301,7 +304,7 @@ impl Builder {
 
 /// What a [`Builder`] needs while it goes on with a frame.
 pub struct Building<'a, M, O> {
-    builder: &'a mut Builder,
+    pub(crate) builder: &'a mut Builder,
     pub turn: &'a mut Turn,
     memory: &'a M,
     objects: &'a O,
@@ -482,7 +485,7 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
                 if view.kind == slot.kind
                     && slot.image.is_some_and(|image| image.view == view.view) =>
             {
-                (view.number, &view.texture.uses)
+                (view.number(self.turn)?, &view.texture.uses)
             }
             View::Buffer(view) if slot.kind == vk::DescriptorType::STORAGE_BUFFER => {
                 (view.number(self.turn)?, &view.buffer.uses)
@@ -790,7 +793,7 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
         if *buffer.is_written.get(self.turn) {
             self.note_in_step(&buffer.uses, Use::Vertices)?;
         }
-        buffer.slice(self.turn)
+        Ok(buffer.slice(self.turn))
     }
 
     /// One stream for each that is bound, and for each that the pipeline reads: what the last draw bound would still be there.
@@ -893,8 +896,8 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
         let uses = source.into_iter().chain([(&to.uses, Use::CopyTarget)]);
         let barrier = self.next_step(uses)?;
         let work = Work::Copy {
-            from: from.image,
-            to: to.image,
+            from: from.image(),
+            to: to.image(),
             regions: first..self.builder.frame.copies.len(),
         };
         self.builder.step(barrier, work);
@@ -929,11 +932,11 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
             return Err("a copy past the end of a buffer, or within one".into());
         }
         to.let_gpu_write(self.turn, size != to.size)?;
-        let mut source = from.slice(self.turn)?.after(start.into());
+        let mut source = from.slice(self.turn).after(start.into());
         source.size = size.into();
         let work = Work::CopyBuffer {
             from: source,
-            to: to.slice(self.turn)?.after(at.into()),
+            to: to.slice(self.turn).after(at.into()),
         };
         let barrier =
             self.next_step([(&from.uses, Use::CopySource), (&to.uses, Use::CopyTarget)])?;
@@ -963,7 +966,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         let from = room.memory.take(data.len() as u64, TEXEL_ALIGNMENT)?;
         // SAFETY: the slice is new.
         unsafe { from.write(data) };
-        let to = buffer.slice(self.turn)?.after(start.into());
+        let to = buffer.slice(self.turn).after(start.into());
         let barrier = self.next_step([(&buffer.uses, Use::CopyTarget)])?;
         self.builder.step(barrier, Work::CopyBuffer { from, to });
         *buffer.used.get_mut(self.turn) = self.builder.device.current();
@@ -1010,7 +1013,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
                 .dst_offsets(corners(level));
             let barrier = self.next_step([(&texture.uses, Use::CopyTarget)])?;
             self.builder
-                .step(barrier, Work::Scale(texture.image, Box::new(region)));
+                .step(barrier, Work::Scale(texture.image(), Box::new(region)));
         }
         Ok(())
     }
@@ -1123,11 +1126,11 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         }
         let regions = first..self.builder.frame.transfers.len();
         let (of_texture, of_staging, work) = if reads {
-            let (from, to) = (texture.image, staging.slice.buffer);
+            let (from, to) = (texture.image(), staging.slice.buffer);
             let work = Work::Read { from, to, regions };
             (Use::CopySource, Use::CopyTarget, work)
         } else {
-            let (from, to) = (staging.slice.buffer, texture.image);
+            let (from, to) = (staging.slice.buffer, texture.image());
             let work = Work::Fill { from, to, regions };
             (Use::CopyTarget, Use::CopySource, work)
         };
@@ -1155,7 +1158,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
             .extend(texture.copies(from.offset));
         let work = Work::Fill {
             from: from.buffer,
-            to: texture.image,
+            to: texture.image(),
             regions: first..self.builder.frame.transfers.len(),
         };
         let barrier = self.next_step([(&texture.uses, Use::CopyTarget)])?;
@@ -1173,7 +1176,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
             .transfers
             .extend(texture.copies(to.offset));
         let work = Work::Read {
-            from: texture.image,
+            from: texture.image(),
             to: to.buffer,
             regions: first..self.builder.frame.transfers.len(),
         };
@@ -1227,7 +1230,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         let barrier = self.next_step([(&texture.uses, Use::CopyTarget)])?;
         let work = Work::Fill {
             from: slice.buffer,
-            to: texture.image,
+            to: texture.image(),
             regions: first..first + 1,
         };
         self.builder.step(barrier, work);
@@ -1366,8 +1369,8 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
             (&to.texture.uses, Use::WrittenByCompute),
         ])?;
         let conversion = Conversion::ToLight {
-            from: from.number,
-            to: to.number,
+            from: from.number(self.turn)?,
+            to: to.number(self.turn)?,
         };
         self.builder.step(barrier, Work::Convert(conversion, size));
         Ok(())
@@ -1377,7 +1380,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
     pub fn to_roots(&mut self, both: Address, size: [u32; 2]) -> Result<()> {
         let both = self.flat(both, vk::DescriptorType::STORAGE_IMAGE)?;
         let barrier = self.next_step([(&both.texture.uses, Use::WrittenByCompute)])?;
-        let conversion = Conversion::ToRoots(both.number);
+        let conversion = Conversion::ToRoots(both.number(self.turn)?);
         self.builder.step(barrier, Work::Convert(conversion, size));
         Ok(())
     }
@@ -1403,7 +1406,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
                 let barrier = self.next_step([(&texture.uses, Use::CopyTarget)])?;
                 let range = Box::new(subresources(texture.aspects(), view.shows));
                 self.builder
-                    .step(barrier, Work::ClearImage(texture.image, color, range));
+                    .step(barrier, Work::ClearImage(texture.image(), color, range));
             }
             View::Buffer(view) => {
                 let Clear::Bits([bits, ..]) = clear else {
@@ -1412,7 +1415,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
                 if !view.buffer.is_unordered {
                     return Err("a clear of a view that is only for reading".into());
                 }
-                let mut slice = view.buffer.slice(self.turn)?.after(view.first);
+                let mut slice = view.buffer.slice(self.turn).after(view.first);
                 slice.size = slice.size.min(view.size) & !3;
                 if slice.size == 0 {
                     return Ok(());
@@ -1560,7 +1563,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         }
         let buffer = self.objects.buffer(arguments);
         let buffer = buffer.ok_or_else(|| missing("the group counts", arguments))?;
-        let mut asked = buffer.slice(self.turn)?.after(u64::from(offset));
+        let mut asked = buffer.slice(self.turn).after(u64::from(offset));
         if asked.size < group_counts::SIZE {
             return Err("group counts past the end of their buffer".into());
         }
