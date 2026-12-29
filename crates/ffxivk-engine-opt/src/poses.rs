@@ -3,7 +3,7 @@
 //! through whole skeletons call it tens of thousands of times a frame. This looks at 16 bones at once.
 
 use ffxivk_core::{
-    program::{JUMP, Result, Searched},
+    program::{JUMP, Result, Searched, same},
     signature::Check,
     targets::patches::ACCESS_BONE_MODEL_SPACE,
 };
@@ -155,9 +155,12 @@ const TAIL: Check = Check {
 /// As for [`install`](crate::install).
 pub unsafe fn install(program: &Searched) -> Result<()> {
     let function = program.find_checked(&ACCESS_BONE_MODEL_SPACE)?;
-    let tail = program.common_target(&[function + 0x35, function + 0x86])?;
-    program.check(tail, &TAIL)?;
-    let calculate = program.common_target(&[function + 0x60, tail + 0x24])?;
+    let find_calculate = || {
+        let tail = program.common_target(&[function + 0x35, function + 0x86])?;
+        program.check(tail, &TAIL)?;
+        program.common_target(&[function + 0x60, tail + 0x24])
+    };
+    let calculate = find_calculate()?;
 
     // mov rax, rsp; mov [rax + 0x10], edx; push rbx; push rdi; sub rsp, 0xB8; mov [rax + 0x18], rbp
     const FIRST: [u8; 0x13] = [
@@ -178,7 +181,10 @@ pub unsafe fn install(program: &Searched) -> Result<()> {
         assert!(ENGINE.set(engine).is_ok(), "this runs once");
         program.redirect(
             function + PLACE,
-            || program.check(function, &ACCESS_BONE_MODEL_SPACE.1),
+            || {
+                program.check(function, &ACCESS_BONE_MODEL_SPACE.1)?;
+                same(find_calculate()?, calculate)
+            },
             JUMP,
             &UNDO,
             access as *const (),

@@ -6,7 +6,7 @@
 //! are set when a resource is made, before it joins the list, and nothing changes them later.
 
 use ffxivk_core::{
-    program::{JUMP, Program, Result, Searched},
+    program::{JUMP, Program, Result, Searched, same},
     signature::Check,
     targets::patches::{LINK, UNLINK},
 };
@@ -234,11 +234,17 @@ pub unsafe fn install(program: &Searched) -> Result<()> {
         unlink + 0x3C,
         unlink + 0x45,
     ];
-    let lock_place = program.common_target(&lock)?;
+    let find = || {
+        Ok::<_, Box<dyn std::error::Error>>([
+            program.common_target(&lock)?,
+            program.common_target(&newest)?,
+        ])
+    };
+    let found = find()?;
     let engine = Engine {
         program: **program,
-        lock: program.at(lock_place),
-        newest: program.at(program.common_target(&newest)?),
+        lock: program.at(found[0]),
+        newest: program.at(found[1]),
         kinds: Mutex::default(),
     };
     assert!(ENGINE.set(engine).is_ok(), "this runs once");
@@ -252,10 +258,8 @@ pub unsafe fn install(program: &Searched) -> Result<()> {
             link_place + PLACE,
             || {
                 program.check(link_place, &LINK.1)?;
-                let is_same = program.common_target(&lock)? == lock_place;
-                is_same
-                    .then_some(())
-                    .ok_or_else(|| "the lock is another one now".into())
+                program.check(unlink, &UNLINK.1)?;
+                same(find()?, found)
             },
             JUMP,
             &UNDO,

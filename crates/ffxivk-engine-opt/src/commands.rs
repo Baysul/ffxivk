@@ -9,8 +9,7 @@ use ffxivk_core::{
 };
 use std::{
     ffi::c_void,
-    iter,
-    mem::{offset_of, swap, transmute},
+    mem::{MaybeUninit, offset_of, swap, transmute},
     ptr, slice,
     sync::OnceLock,
 };
@@ -19,7 +18,8 @@ use std::{
 #[derive(Clone, Copy)]
 struct Command {
     key: u32,
-    rest: [u32; 3],
+    /// Not everything in it has to be set.
+    rest: [MaybeUninit<u32>; 3],
 }
 
 const BLOCK: usize = 1024;
@@ -52,28 +52,30 @@ impl List {
     /// # Safety
     /// The list has that many, and stays as it is.
     unsafe fn parts(&self, count: usize) -> impl Iterator<Item = &[Command]> + Clone {
-        let next = |block: &*const Block| {
-            // SAFETY: the caller guarantees the block. The last one has something there, too, which nobody uses.
-            Some(unsafe { block.byte_add(NEXT).cast::<*const Block>().read() })
-        };
-        let blocks = iter::successors(Some(self.first), next);
-        (0..count)
-            .step_by(BLOCK)
-            .zip(blocks)
-            .map(move |(start, block)| {
-                // SAFETY: as above.
-                unsafe { slice::from_raw_parts(block.cast(), BLOCK.min(count - start)) }
-            })
+        let mut block = self.first;
+        (0..count).step_by(BLOCK).map(move |start| {
+            // SAFETY: the caller guarantees the blocks. Each but the last one has the address of the next one.
+            unsafe {
+                if start != 0 {
+                    block = block.byte_add(NEXT).cast::<*const Block>().read();
+                }
+                slice::from_raw_parts(block.cast(), BLOCK.min(count - start))
+            }
+        })
     }
 }
 
 /// How often each value is there.
 type Counts = [u32; 256];
 
-/// Sorts by one byte of the key, and keeps the order among those where it is the same.
+/// Where commands go. There can be anything before.
+type Room = [MaybeUninit<Command>];
+
+/// Sorts by one byte of the key, and keeps the order among those where it is the same. The counts say how often each value is
+/// there, so this fills the room.
 fn sort_by_byte<'a>(
     parts: impl Iterator<Item = &'a [Command]>,
-    to: &mut [Command],
+    to: &mut Room,
     byte: usize,
     counts: &Counts,
 ) {
@@ -85,29 +87,31 @@ fn sort_by_byte<'a>(
     for part in parts {
         for command in part {
             let place = &mut places[usize::from(command.key.to_le_bytes()[byte])];
-            to[*place as usize] = *command;
+            to[*place as usize].write(*command);
             *place += 1;
         }
     }
 }
 
-fn copy<'a>(parts: impl Iterator<Item = &'a [Command]>, to: &mut [Command]) {
+/// Fills the room with as many commands.
+fn copy<'a>(parts: impl Iterator<Item = &'a [Command]>, to: &mut Room) {
     for (part, to) in parts.zip(to.chunks_mut(BLOCK)) {
-        to.copy_from_slice(part);
+        to.write_copy_of_slice(part);
     }
 }
 
 /// Writes them to the output in the order of their keys. The spare room is as long as the output.
 fn sort<'a>(
     parts: impl Iterator<Item = &'a [Command]> + Clone,
-    output: &mut [Command],
-    spare: &mut [Command],
+    output: &mut Room,
+    spare: &mut Room,
 ) {
     /// For fewer than this, counting is not worth it.
     const FEW: usize = 64;
     if output.len() < FEW {
         copy(parts, output);
-        output.sort_by_key(|command| command.key);
+        // SAFETY: that filled it.
+        unsafe { output.assume_init_mut() }.sort_by_key(|command| command.key);
         return;
     }
     let mut counts: [Counts; 4] = [[0; _]; _];
@@ -133,7 +137,11 @@ fn sort<'a>(
     for (byte, counts) in passes() {
         match parts.take() {
             Some(parts) => sort_by_byte(parts, to, byte, counts),
-            None => sort_by_byte(iter::once(&*from), to, byte, counts),
+            None => {
+                // SAFETY: the pass before filled it.
+                let sorted = unsafe { from.assume_init_ref() };
+                sort_by_byte(std::iter::once(sorted), to, byte, counts);
+            }
         }
         swap(&mut to, &mut from);
     }
@@ -173,8 +181,8 @@ unsafe extern "system" fn gather(
         let spare = output.add(list.block_count as usize * BLOCK);
         sort(
             list.parts(used),
-            slice::from_raw_parts_mut(output, used),
-            slice::from_raw_parts_mut(spare, used),
+            slice::from_raw_parts_mut(output.cast(), used),
+            slice::from_raw_parts_mut(spare.cast(), used),
         );
         output
     }
@@ -196,6 +204,7 @@ pub unsafe fn install(program: &Searched) -> Result<()> {
     const PLACE: u32 = 0x99;
     let check = || -> Result<()> {
         program.check(device, &GATHER_DEVICE.1)?;
+        program.check(context, &GATHER_CONTEXT.1)?;
         if program.target(device + PLACE + 1)? != context {
             return Err("Device::GatherCommands calls something else".into());
         }

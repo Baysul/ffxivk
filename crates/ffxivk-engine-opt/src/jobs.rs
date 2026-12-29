@@ -6,7 +6,7 @@
 //! There is one entry for the whole list in the engine's queue. Each worker that takes it runs tasks until none is left.
 
 use ffxivk_core::{
-    program::{JUMP, Result, Searched},
+    program::{JUMP, Result, Searched, same},
     signature::Check,
     targets::patches::EXECUTE_JOBS,
 };
@@ -118,11 +118,9 @@ const _: () = assert!(
 );
 
 type Execute = unsafe extern "system" fn(*const Manager, *const f32, *const *mut Task, u32);
-type WakeAll = unsafe extern "system" fn(*const Pool);
 
 struct Engine {
     execute: Execute,
-    wake_all: WakeAll,
     queue: *const Queue,
 }
 
@@ -273,6 +271,7 @@ impl Queue {
             .wrapping_add(index as usize)
     }
 
+    /// Only with the lock.
     fn is_empty(&self) -> bool {
         self.read.load(Ordering::Acquire) == self.write.load(Ordering::Acquire)
     }
@@ -307,16 +306,17 @@ impl Queue {
         self.with(|queue| {
             let is_queued =
                 LIST.helpers.load(Ordering::Relaxed) < LIST.most_helpers.swap(0, Ordering::Relaxed);
+            if !is_queued || queue.is_empty() {
+                return;
+            }
             let read = queue.read.load(Ordering::Relaxed);
-            // SAFETY: the lock is ours, and entries stay as they were once they are read.
+            // SAFETY: the lock is ours, and there is an entry.
             let (object, number) = unsafe {
                 let entry = queue.entry(read);
                 ((*entry).object, (*entry).function[0])
             };
             // It can only be taken out if it is the next one.
-            if is_queued
-                && !queue.is_empty()
-                && ptr::eq(object.cast(), &raw const LIST)
+            if ptr::eq(object.cast(), &raw const LIST)
                 && number == LIST.number.load(Ordering::Relaxed)
             {
                 queue.read.store((read + 1) % ENTRIES, Ordering::Release);
@@ -334,6 +334,26 @@ impl Queue {
     }
 }
 
+impl Worker {
+    /// Has it look at the queue, now or once more after what it does. Returns whether it will.
+    fn wake(&self) -> bool {
+        /// Then it looks once more in any case.
+        const ENOUGH: i32 = 2;
+        if self.pending.load(Ordering::Relaxed) >= ENOUGH
+            || self.pending.fetch_add(1, Ordering::AcqRel) != 0
+        {
+            return true;
+        }
+        // SAFETY: this is the worker's event.
+        let is_awake = unsafe { SetEvent(self.wake) }.is_ok();
+        if !is_awake {
+            // There is only less help then, but nobody may wait for this one.
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        is_awake
+    }
+}
+
 impl Pool {
     /// # Safety
     /// This is the engine's pool.
@@ -345,40 +365,29 @@ impl Pool {
         workers.iter().map(|&worker| unsafe { &*worker })
     }
 
-    /// Wakes some of the workers that sleep, as the engine wakes all of them.
+    /// Wakes some of the workers that sleep. If none does, all of them look at the queue once more, as with the engine's
+    /// function.
     ///
     /// # Safety
     /// As above.
-    unsafe fn wake(&self, engine: &Engine, count: u32) {
-        let (mut woken, mut has_failed) = (0, false);
+    unsafe fn wake(&self, count: u32) {
         // SAFETY: the caller guarantees it.
-        for worker in unsafe { self.workers() } {
-            if woken == count {
-                return;
+        let workers = || unsafe { self.workers() }.filter(|worker| !worker.is_skipped);
+        let asleep = workers().filter(|worker| worker.pending.load(Ordering::Relaxed) == 0);
+        if asleep
+            .filter(|worker| worker.wake())
+            .take(count as usize)
+            .count()
+            == 0
+        {
+            for worker in workers() {
+                worker.wake();
             }
-            if worker.is_skipped || worker.pending.load(Ordering::Relaxed) != 0 {
-                continue;
-            }
-            if worker.pending.fetch_add(1, Ordering::AcqRel) == 0 {
-                // SAFETY: this is the worker's event.
-                if unsafe { SetEvent(worker.wake) }.is_err() {
-                    // Then there is only less help, but nobody may wait for this one.
-                    worker.pending.fetch_sub(1, Ordering::AcqRel);
-                    has_failed = true;
-                    continue;
-                }
-            }
-            woken += 1;
-        }
-        // The engine's function counts on the event.
-        if woken == 0 && !has_failed {
-            // SAFETY: this is the function for this pool.
-            unsafe { (engine.wake_all)(self) };
         }
     }
 
     /// Waits until everything is done that was in the queue, too, as the engine's function does. That one only looks at the
-    /// workers. To look at the queue as well, and without its lock, can only make this wait longer.
+    /// workers.
     ///
     /// # Safety
     /// As above.
@@ -386,10 +395,11 @@ impl Pool {
         let is_idle = || {
             // SAFETY: the caller guarantees it.
             let mut workers = unsafe { self.workers() };
-            queue.is_empty() && workers.all(|worker| worker.pending.load(Ordering::Acquire) == 0)
+            workers.all(|worker| worker.pending.load(Ordering::Acquire) == 0)
         };
         let mut spins = 0;
-        while !is_idle() {
+        // Someone can have taken the last entry between the first two looks.
+        while !(is_idle() && queue.with(Queue::is_empty) && is_idle()) {
             spins += 1;
             if spins < SPINS {
                 hint::spin_loop();
@@ -434,7 +444,7 @@ unsafe extern "system" fn execute(
         // If this fails, the wait below only ends early and goes on looking.
         _ = ResetEvent(pool.idle);
         queue.start(tasks, count, helpers, *delta_time);
-        pool.wake(engine, helpers);
+        pool.wake(helpers);
 
         let start = _rdtsc();
         let done = work(
@@ -466,13 +476,17 @@ const WAKE_ALL: Check = Check {
 /// As for [`install`](crate::install).
 pub unsafe fn install(program: &Searched) -> Result<()> {
     let function = program.find_checked(&EXECUTE_JOBS)?;
-    let queue = program.common_target(&[0x92, 0x99, 0x127, 0x132].map(|at| function + at))?;
-    let lock = program.common_target(&[function + 0x86, function + 0xA4])?;
-    if lock != queue + offset_of!(Queue, lock) as u32 {
-        return Err("the lock of the queue is somewhere else".into());
-    }
-    let wake_all = program.target(function + 0x141)?;
-    program.check(wake_all, &WAKE_ALL)?;
+    let find_queue = || -> Result<u32> {
+        let queue = program.common_target(&[0x92, 0x99, 0x127, 0x132].map(|at| function + at))?;
+        let lock = program.common_target(&[function + 0x86, function + 0xA4])?;
+        if lock != queue + offset_of!(Queue, lock) as u32 {
+            return Err("the lock of the queue is somewhere else".into());
+        }
+        // This says what the fields of a worker are.
+        program.check(program.target(function + 0x141)?, &WAKE_ALL)?;
+        Ok(queue)
+    };
+    let queue = find_queue()?;
 
     /// Where the function starts to run if there are any tasks.
     const START: u32 = 9;
@@ -489,13 +503,15 @@ pub unsafe fn install(program: &Searched) -> Result<()> {
     unsafe {
         let engine = Engine {
             execute: transmute::<*const (), Execute>(whole),
-            wake_all: transmute::<*mut u8, WakeAll>(program.at(wake_all)),
             queue: program.at(queue),
         };
         assert!(ENGINE.set(engine).is_ok(), "this runs once");
         program.redirect(
             function + PLACE,
-            || program.check(function, &EXECUTE_JOBS.1),
+            || {
+                program.check(function, &EXECUTE_JOBS.1)?;
+                same(find_queue()?, queue)
+            },
             JUMP,
             &UNDO,
             execute as *const (),

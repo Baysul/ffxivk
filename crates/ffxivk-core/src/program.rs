@@ -306,6 +306,14 @@ impl Program {
     }
 }
 
+/// Fails if what the code leads to is not what it was when the caller looked at it first.
+pub fn same<T: PartialEq>(now: T, before: T) -> Result<()> {
+    if now == before {
+        return Ok(());
+    }
+    Err("the code leads somewhere else now".into())
+}
+
 /// `jmp [rip]`, and the address right after it.
 fn jump(target: *const ()) -> [u8; 14] {
     let mut code = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
