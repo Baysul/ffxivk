@@ -31,6 +31,7 @@ pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 pub const QUERY_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
 pub const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
+pub const CREATE_FRAME_GENERATION: u64 = 0x0002_0001;
 pub const CREATE_BACKEND_VK: u64 = 0x0100_0003;
 pub const QUERY_VERSIONS: u64 = 4;
 pub const OVERRIDE_VERSION: u64 = 5;
@@ -41,10 +42,23 @@ pub const UPSCALER_VERSION: u32 = 4 << 22 | 1 << 12 | 2;
 
 pub mod create_flags {
     pub const HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
+    pub const DISPLAY_RESOLUTION_MOTION: u32 = 1 << 1;
+    pub const JITTERED_MOTION: u32 = 1 << 2;
     pub const DEPTH_INVERTED: u32 = 1 << 3;
     pub const DEPTH_INFINITE: u32 = 1 << 4;
     pub const AUTO_EXPOSURE: u32 = 1 << 5;
+    pub const DYNAMIC_RESOLUTION: u32 = 1 << 6;
     pub const DEBUG_CHECKING: u32 = 1 << 7;
+    /// The colours are not proportional to light.
+    pub const NON_LINEAR_COLOR: u32 = 1 << 8;
+    pub const DEBUG_VIEW: u32 = 1 << 9;
+}
+
+pub mod dispatch_flags {
+    /// Draws the inputs over the result. Needs [`DEBUG_VIEW`](super::create_flags::DEBUG_VIEW).
+    pub const DEBUG_VIEW: u32 = 1 << 0;
+    /// With [`NON_LINEAR_COLOR`](super::create_flags::NON_LINEAR_COLOR): the colours are sRGB.
+    pub const SRGB: u32 = 1 << 1;
 }
 
 pub mod state {
@@ -53,14 +67,39 @@ pub mod state {
 }
 
 pub mod format {
+    use ash::vk::Format;
+
     pub const R16G16B16A16_FLOAT: u32 = 4;
     pub const R16G16_FLOAT: u32 = 18;
     pub const R32_FLOAT: u32 = 28;
+
+    /// The library's name for a format. Depth counts as what shaders read from it.
+    pub const fn of(format: Format) -> Option<u32> {
+        Some(match format {
+            Format::R32G32B32A32_SFLOAT => 3,
+            Format::R16G16B16A16_SFLOAT => R16G16B16A16_FLOAT,
+            Format::R32G32_SFLOAT => 6,
+            Format::R8G8B8A8_UNORM => 10,
+            Format::R8G8B8A8_SRGB => 12,
+            Format::B8G8R8A8_UNORM => 14,
+            Format::B8G8R8A8_SRGB => 15,
+            Format::B10G11R11_UFLOAT_PACK32 => 16,
+            Format::A2B10G10R10_UNORM_PACK32 => 17,
+            Format::R16G16_SFLOAT => R16G16_FLOAT,
+            Format::R16_SFLOAT => 21,
+            Format::R16_UNORM | Format::D16_UNORM => 23,
+            Format::R8_UNORM => 25,
+            Format::R32_SFLOAT | Format::D32_SFLOAT | Format::D32_SFLOAT_S8_UINT => R32_FLOAT,
+            _ => return None,
+        })
+    }
 }
 
 pub mod usage {
     pub const READ_ONLY: u32 = 0;
     pub const UNORDERED_ACCESS: u32 = 1 << 1;
+    pub const DEPTH_TARGET: u32 = 1 << 2;
+    pub const STENCIL_TARGET: u32 = 1 << 5;
 }
 
 const RESOURCE_TEXTURE_2D: u32 = 2;

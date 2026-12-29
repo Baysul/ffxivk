@@ -10,7 +10,6 @@ publish.workspace = true
 ash = { package = "lye", version = "0.1" }
 ffxivk-upscale = { path = "../../crates/ffxivk-upscale" }
 half = "2"
-libloading = "0.8"
 
 [lints]
 workspace = true

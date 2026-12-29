@@ -124,7 +124,6 @@ version = "0.1.0"
 dependencies = [
  "ffxivk-upscale",
  "half",
- "libloading 0.8.9",
  "lye",
 ]
 
@@ -172,6 +171,7 @@ dependencies = [
 name = "ffxivk-upscale"
 version = "0.1.0"
 dependencies = [
+ "libloading 0.8.9",
  "lye",
 ]
 

@@ -5,16 +5,13 @@
 mod gpu;
 
 use ash::vk;
-use ffxivk_upscale::ffx::{self, Coords, Dimensions, Header, Resource};
+use ffxivk_upscale::{
+    ffx::{self, Coords, Dimensions, Header, Resource},
+    fsr::{Library, Options, Upscaler},
+};
 use gpu::{Gpu, Image, Result};
 use half::f16;
-use libloading::Library;
-use std::{
-    env,
-    ffi::{CStr, c_char, c_void},
-    process::ExitCode,
-    ptr,
-};
+use std::{env, process::ExitCode};
 
 const WARM_UP: usize = 30;
 const FRAMES: usize = 200;
@@ -33,21 +30,6 @@ const CASES: &[(&str, Dimensions, Dimensions)] = &[
 
 const fn size(width: u32, height: u32) -> Dimensions {
     Dimensions { width, height }
-}
-
-struct Api {
-    create: ffx::CreateContext,
-    destroy: ffx::DestroyContext,
-    query: ffx::Query,
-    dispatch: ffx::Dispatch,
-}
-
-fn check(what: &str, code: u32) -> Result<()> {
-    if code == ffx::OK {
-        Ok(())
-    } else {
-        Err(format!("{what} returned {code}").into())
-    }
 }
 
 unsafe extern "C" fn message(kind: u32, text: *const u16) {
@@ -106,46 +88,6 @@ fn mean_error(bytes: &[u8], size: Dimensions) -> f64 {
     sum / (f64::from(size.width) * f64::from(size.height) * 3.0)
 }
 
-fn versions(api: &Api, gpu: &Gpu) -> Result<Vec<(u64, String)>> {
-    let context = gpu.context();
-    let mut count = 0;
-    let mut query = ffx::QueryVersions {
-        header: Header::new(ffx::QUERY_VERSIONS),
-        create_kind: ffx::CREATE_UPSCALE,
-        device: (&raw const context).cast(),
-        count: &mut count,
-        ids: ptr::null_mut(),
-        names: ptr::null_mut(),
-    };
-    // SAFETY: the first call asks for the count, and the second gets arrays of that length.
-    unsafe {
-        check(
-            "query versions",
-            (api.query)(ptr::null_mut(), (&raw mut query).cast()),
-        )?;
-        let mut ids = vec![0u64; *query.count as usize];
-        let mut names = vec![ptr::null::<c_char>(); ids.len()];
-        query.ids = ids.as_mut_ptr();
-        query.names = names.as_mut_ptr();
-        check(
-            "query versions",
-            (api.query)(ptr::null_mut(), (&raw mut query).cast()),
-        )?;
-        let name = |n: *const c_char| {
-            if n.is_null() {
-                "?".into()
-            } else {
-                CStr::from_ptr(n).to_string_lossy()
-            }
-        };
-        Ok(ids
-            .into_iter()
-            .zip(names)
-            .map(|(id, n)| (id, name(n).into_owned()))
-            .collect())
-    }
-}
-
 struct Timing {
     median: f64,
     p95: f64,
@@ -187,57 +129,29 @@ fn images(gpu: &Gpu, render: Dimensions, display: Dimensions) -> Result<Images> 
 }
 
 fn bench(
-    api: &Api,
+    library: &Library,
     gpu: &Gpu,
     version: u64,
     (render, display): (Dimensions, Dimensions),
-    (warm_up, count): (usize, usize),
+    count: (usize, usize),
 ) -> Result<Timing> {
-    // Built from the tail up: a descriptor must not change once the one before it points at it.
-    let mut api_version = ffx::CreateUpscaleVersion {
-        header: Header::new(ffx::CREATE_UPSCALE_VERSION),
-        version: ffx::UPSCALER_VERSION,
-    };
-    let mut choice = ffx::OverrideVersion {
-        header: Header {
-            kind: ffx::OVERRIDE_VERSION,
-            next: (&raw mut api_version).cast(),
-        },
-        version_id: version,
-    };
-    let mut backend = ffx::CreateBackendVk {
-        header: Header {
-            kind: ffx::CREATE_BACKEND_VK,
-            next: (&raw mut choice).cast(),
-        },
-        context: gpu.context(),
-    };
-    let mut create = ffx::CreateUpscale {
-        header: Header {
-            kind: ffx::CREATE_UPSCALE,
-            next: (&raw mut backend).cast(),
-        },
+    let options = Options {
+        version,
         flags: ffx::create_flags::HIGH_DYNAMIC_RANGE
             | ffx::create_flags::DEPTH_INVERTED
             | ffx::create_flags::DEPTH_INFINITE
             | ffx::create_flags::AUTO_EXPOSURE
             | ffx::create_flags::DEBUG_CHECKING,
-        max_render_size: render,
-        max_upscale_size: display,
+        render,
+        display,
         message: Some(message),
     };
-
-    let mut context: *mut c_void = ptr::null_mut();
-    // SAFETY: the descriptor chain lives until the call returns.
-    check("create context", unsafe {
-        (api.create)(&mut context, (&raw mut create).cast(), ptr::null())
-    })?;
+    // SAFETY: the device outlives this function, and has the extensions if the GPU does.
+    let mut upscaler = unsafe { library.upscaler(gpu.context(), &options) }?;
     let images = images(gpu, render, display)?;
-    let result = frames(api, gpu, &mut context, &images, (warm_up, count));
-    // SAFETY: every run has finished, so nothing uses the context.
-    check("destroy context", unsafe {
-        (api.destroy)(&mut context, ptr::null())
-    })?;
+    let result = frames(&mut upscaler, gpu, &images, count);
+    // Every run has finished, so nothing uses it.
+    drop(upscaler);
     for image in [images.color, images.depth, images.motion, images.output] {
         gpu.destroy(image);
     }
@@ -245,24 +159,13 @@ fn bench(
 }
 
 fn frames(
-    api: &Api,
+    upscaler: &mut Upscaler<'_>,
     gpu: &Gpu,
-    context: &mut *mut c_void,
     images: &Images,
     (warm_up, count): (usize, usize),
 ) -> Result<Timing> {
     let (render, display) = (images.color.size, images.output.size);
-    let mut phases = 0;
-    let mut query = ffx::QueryJitterPhaseCount {
-        header: Header::new(ffx::QUERY_JITTER_PHASE_COUNT),
-        render_width: render.width,
-        display_width: display.width,
-        count: &mut phases,
-    };
-    // SAFETY: the query points at a live integer.
-    check("query jitter phases", unsafe {
-        (api.query)(context, (&raw mut query).cast())
-    })?;
+    upscaler.jitter_phases(render.width, display.width)?;
     let read = |image: &Image, format| {
         Resource::image(
             image.handle,
@@ -317,9 +220,7 @@ fn frames(
                 ..dispatch
             };
             // SAFETY: the images are alive and in the states the descriptor gives.
-            check("dispatch", unsafe {
-                (api.dispatch)(context, (&raw const dispatch).cast())
-            })
+            unsafe { upscaler.record(&dispatch) }
         })?;
         if frame >= warm_up {
             times.push(time);
@@ -339,34 +240,42 @@ fn main() -> Result<ExitCode> {
         "usage: ffxivk-fsr-bench <amd_fidelityfx_upscaler_vk.dll> [list | check | case filter]",
     )?;
     let filter = env::args().nth(2).unwrap_or_default();
-    // SAFETY: the user names a FidelityFX library, whose exports have the types in `ffx`.
-    let (_library, api) = unsafe {
-        let library = Library::new(path)?;
-        let api = Api {
-            create: *library.get(b"ffxCreateContext\0")?,
-            destroy: *library.get(b"ffxDestroyContext\0")?,
-            query: *library.get(b"ffxQuery\0")?,
-            dispatch: *library.get(b"ffxDispatch\0")?,
-        };
-        (library, api)
-    };
+    // SAFETY: the user names a FidelityFX library.
+    let library = unsafe { Library::load(&path) }?;
     let gpu = Gpu::new()?;
     println!("{}, optional extensions: {:?}", gpu.name, gpu.extensions);
-    let versions = versions(&api, &gpu)?;
-    println!("providers: {versions:x?}");
     if filter == "list" {
+        for (what, kind) in [
+            ("upscaling", ffx::CREATE_UPSCALE),
+            ("frame generation", ffx::CREATE_FRAME_GENERATION),
+        ] {
+            // SAFETY: the device is alive.
+            match unsafe { library.versions(&gpu.context(), kind) } {
+                Ok(versions) => println!("{what}: {versions:x?}"),
+                Err(error) => println!("{what}: {error}"),
+            }
+        }
         return Ok(ExitCode::SUCCESS);
     }
+    // SAFETY: the device is alive.
+    let versions = unsafe { library.versions(&gpu.context(), ffx::CREATE_UPSCALE) }?;
+    println!("providers: {versions:x?}");
     let (filter, warm_up, frames) = match filter.as_str() {
         "check" => ("", 0, CHECK_FRAMES),
         filter => (filter, WARM_UP, FRAMES),
     };
 
     let mut failed = false;
-    for (id, name) in &versions {
-        println!("FSR {name}");
+    for version in &versions {
+        println!("FSR {}", version.name);
         for (case, render, display) in CASES.iter().filter(|(case, ..)| case.contains(filter)) {
-            match bench(&api, &gpu, *id, (*render, *display), (warm_up, frames)) {
+            match bench(
+                &library,
+                &gpu,
+                version.id,
+                (*render, *display),
+                (warm_up, frames),
+            ) {
                 Ok(t) => {
                     let sane = t.error <= TOLERANCE;
                     failed |= !sane;

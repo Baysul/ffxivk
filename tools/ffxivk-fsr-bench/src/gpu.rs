@@ -55,14 +55,18 @@ impl Gpu {
                 &vk::InstanceCreateInfo::default().application_info(&app),
                 None,
             )?;
-            let physical = instance
-                .enumerate_physical_devices()?
-                .into_iter()
-                .find(|p| {
-                    instance.get_physical_device_properties(*p).device_type
-                        == vk::PhysicalDeviceType::DISCRETE_GPU
-                })
-                .ok_or("no discrete GPU")?;
+            let devices = instance.enumerate_physical_devices()?;
+            let kind = |physical| {
+                instance
+                    .get_physical_device_properties(physical)
+                    .device_type
+            };
+            let is_discrete =
+                |physical: &_| kind(*physical) == vk::PhysicalDeviceType::DISCRETE_GPU;
+            // The software renderer is enough to check the image.
+            let physical = devices.iter().copied().find(is_discrete);
+            let physical = physical.or(devices.first().copied());
+            let physical = physical.ok_or("no Vulkan device")?;
             let properties = instance.get_physical_device_properties(physical);
             let family = instance
                 .get_physical_device_queue_family_properties(physical)
