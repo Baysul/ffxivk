@@ -3,7 +3,7 @@
 //! Both keep the order of commands with the same key, so there is only one possible result.
 
 use ffxivk_core::{
-    program::{CALL, Result, Searched},
+    program::{CALL, Result, Searched, same},
     signature::Check,
     targets::patches::{GATHER_CONTEXT, GATHER_DEVICE},
 };
@@ -202,24 +202,25 @@ pub unsafe fn install(program: &Searched) -> Result<()> {
     let context = program.find_checked(&GATHER_CONTEXT)?;
     /// Where one calls the other.
     const PLACE: u32 = 0x99;
-    let check = || -> Result<()> {
+    let resolve_targets = || -> Result<(u32, u32)> {
         program.check(device, &GATHER_DEVICE.1)?;
         program.check(context, &GATHER_CONTEXT.1)?;
         if program.target(device + PLACE + 1)? != context {
             return Err("Device::GatherCommands calls something else".into());
         }
-        Ok(())
+        let sort = program.common_target(&[context + 0x148, context + 0x15D])?;
+        program.check(sort, &SORT)?;
+        // All of these are `memcpy`.
+        let copy = program.common_target(&[
+            context + 0x7D,
+            context + 0x9F,
+            context + 0x1F1,
+            sort + 0x197,
+        ])?;
+        Ok((sort, copy))
     };
-    check()?;
-    let sort = program.common_target(&[context + 0x148, context + 0x15D])?;
-    program.check(sort, &SORT)?;
-    // All of these are `memcpy`.
-    program.common_target(&[
-        context + 0x7D,
-        context + 0x9F,
-        context + 0x1F1,
-        sort + 0x197,
-    ])?;
+    let expected = resolve_targets()?;
+    let check = || same(resolve_targets()?, expected);
     // SAFETY: this is the function, and ours does the same for the same arguments.
     unsafe {
         let engine = transmute::<*mut u8, Gather>(program.at(context));

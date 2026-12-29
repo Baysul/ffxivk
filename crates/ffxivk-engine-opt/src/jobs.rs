@@ -26,8 +26,8 @@ use std::{
 use windows::Win32::{
     Foundation::HANDLE,
     System::Threading::{
-        CRITICAL_SECTION, EnterCriticalSection, INFINITE, LeaveCriticalSection, ResetEvent,
-        SetEvent, Sleep, WaitForSingleObject,
+        CRITICAL_SECTION, EnterCriticalSection, LeaveCriticalSection, ResetEvent, SetEvent,
+        WaitForSingleObject,
     },
 };
 
@@ -334,23 +334,39 @@ impl Queue {
     }
 }
 
+enum Wake {
+    /// The worker is already running or was signaled cleanly.
+    Awake,
+    /// `SetEvent` failed permanently on a sleeping worker (`pending` was reset to 0).
+    /// `transfer` is true if a competing producer incremented `pending` assuming this worker would wake.
+    Failed { transfer: bool },
+}
+
 impl Worker {
-    /// Has it look at the queue, now or once more after what it does. Returns whether it will.
-    fn wake(&self) -> bool {
+    /// Has it look at the queue, now or once more after what it does.
+    fn wake(&self) -> Wake {
         /// Then it looks once more in any case.
         const ENOUGH: i32 = 2;
-        if self.pending.load(Ordering::Relaxed) >= ENOUGH
+        if self.pending.load(Ordering::Acquire) >= ENOUGH
             || self.pending.fetch_add(1, Ordering::AcqRel) != 0
         {
-            return true;
+            return Wake::Awake;
         }
-        // SAFETY: this is the worker's event.
-        let is_awake = unsafe { SetEvent(self.wake) }.is_ok();
-        if !is_awake {
-            // There is only less help then, but nobody may wait for this one.
-            self.pending.fetch_sub(1, Ordering::AcqRel);
+        for _ in 0..8 {
+            // SAFETY: this is the worker's event.
+            if unsafe { SetEvent(self.wake) }.is_ok() {
+                return Wake::Awake;
+            }
+            hint::spin_loop();
         }
-        is_awake
+        // `0 -> 1` was ours and every `SetEvent` failed, so no producer signaled this worker's auto-reset event while
+        // `pending > 0`. In the native worker loop (`0x14005fcf0`), a worker that reached `pending == 0` stays blocked in
+        // `WaitForSingleObject(self.wake, INFINITE)` until signaled, so it cannot be executing. Resetting `pending` to 0
+        // preserves the native counter invariant (`0x140061280`) instead of stranding the pool.
+        let stolen = self.pending.swap(0, Ordering::AcqRel);
+        Wake::Failed {
+            transfer: stolen > 1,
+        }
     }
 }
 
@@ -366,24 +382,90 @@ impl Pool {
     }
 
     /// Wakes some of the workers that sleep. If none does, all of them look at the queue once more, as with the engine's
-    /// function.
+    /// function. Returns whether at least one healthy worker is awake/signaled with no unresolved transfer.
     ///
     /// # Safety
     /// As above.
-    unsafe fn wake(&self, count: u32) {
-        // SAFETY: the caller guarantees it.
-        let workers = || unsafe { self.workers() }.filter(|worker| !worker.is_skipped);
-        let asleep = workers().filter(|worker| worker.pending.load(Ordering::Relaxed) == 0);
-        if asleep
-            .filter(|worker| worker.wake())
-            .take(count as usize)
-            .count()
-            == 0
-        {
-            for worker in workers() {
-                worker.wake();
+    unsafe fn wake(&self, count: u32) -> bool {
+        let workers = || {
+            // SAFETY: the caller guarantees this is the engine's pool.
+            unsafe { self.workers() }
+                .enumerate()
+                .filter(|(_, worker)| !worker.is_skipped)
+        };
+        let mut woke = 0usize;
+        let mut any_awake = false;
+        let mut failed_mask = 0u64;
+        let mut needs_transfer = false;
+        for (index, worker) in workers() {
+            if worker.pending.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            match worker.wake() {
+                Wake::Awake => {
+                    woke += 1;
+                    any_awake = true;
+                    needs_transfer = false;
+                    if woke >= count as usize {
+                        break;
+                    }
+                }
+                Wake::Failed { transfer } => {
+                    if index < 64 {
+                        failed_mask |= 1 << index;
+                    }
+                    needs_transfer |= transfer;
+                }
             }
         }
+        // If no sleeping worker was woken, bump all remaining healthy workers (as the engine does).
+        if woke == 0 {
+            for (index, worker) in workers() {
+                if index < 64 && failed_mask & (1 << index) != 0 {
+                    continue;
+                }
+                match worker.wake() {
+                    Wake::Awake => {
+                        any_awake = true;
+                        needs_transfer = false;
+                    }
+                    Wake::Failed { transfer } => {
+                        if index < 64 {
+                            failed_mask |= 1 << index;
+                        }
+                        needs_transfer |= transfer;
+                    }
+                }
+            }
+        }
+        // If any failed wake cleared a competing producer's increment after our last successful wake, wake/bump a healthy
+        // worker strictly after `swap(0)` so the competing producer's queued work cannot be stranded.
+        while needs_transfer {
+            let mut transferred = false;
+            needs_transfer = false;
+            for (index, worker) in workers() {
+                if index < 64 && failed_mask & (1 << index) != 0 {
+                    continue;
+                }
+                match worker.wake() {
+                    Wake::Awake => {
+                        any_awake = true;
+                        transferred = true;
+                        break;
+                    }
+                    Wake::Failed { transfer } => {
+                        if index < 64 {
+                            failed_mask |= 1 << index;
+                        }
+                        needs_transfer |= transfer;
+                    }
+                }
+            }
+            if !transferred {
+                return false;
+            }
+        }
+        any_awake
     }
 
     /// Waits until everything is done that was in the queue, too, as the engine's function does. That one only looks at the
@@ -392,23 +474,39 @@ impl Pool {
     /// # Safety
     /// As above.
     unsafe fn wait(&self, queue: &Queue) {
+        /// Bounded recovery attempts if every worker is idle while the queue remains nonempty.
+        const MOST_FAILED_WAKES: u32 = 16;
         let is_idle = || {
             // SAFETY: the caller guarantees it.
             let mut workers = unsafe { self.workers() };
             workers.all(|worker| worker.pending.load(Ordering::Acquire) == 0)
         };
-        let mut spins = 0;
+        let mut spins = 0u32;
+        let mut failed_wakes = 0u32;
         // Someone can have taken the last entry between the first two looks.
         while !(is_idle() && queue.with(Queue::is_empty) && is_idle()) {
             spins += 1;
             if spins < SPINS {
                 hint::spin_loop();
-            } else if spins == SPINS {
-                // SAFETY: this is the pool's event, which the last worker sets.
-                unsafe { WaitForSingleObject(self.idle, INFINITE) };
             } else {
-                // SAFETY: this is always possible.
-                unsafe { Sleep(0) };
+                // If every worker is idle while entries remain (e.g., an earlier wake transfer failed across all workers),
+                // retry waking with a fresh failure mask, and stop spinning if the pool's events are permanently unusable.
+                if is_idle() && !queue.with(Queue::is_empty) {
+                    // SAFETY: the caller guarantees this is the engine's pool.
+                    if unsafe { self.wake(1) } {
+                        failed_wakes = 0;
+                    } else {
+                        failed_wakes += 1;
+                        if failed_wakes >= MOST_FAILED_WAKES {
+                            // Every worker's wake handle failed repeatedly while jobs remain queued. Neither we nor the
+                            // native scheduler can complete them; fail explicitly rather than returning with unfinished jobs.
+                            std::process::abort();
+                        }
+                    }
+                }
+                // Bounded wait so a missed idle signal never hangs forever.
+                // SAFETY: this is the pool's event, which the last worker sets.
+                unsafe { WaitForSingleObject(self.idle, 1) };
             }
         }
     }
@@ -444,7 +542,7 @@ unsafe extern "system" fn execute(
         // If this fails, the wait below only ends early and goes on looking.
         _ = ResetEvent(pool.idle);
         queue.start(tasks, count, helpers, *delta_time);
-        pool.wake(helpers);
+        let woke_any = pool.wake(helpers);
 
         let start = _rdtsc();
         let done = work(
@@ -462,6 +560,11 @@ unsafe extern "system" fn execute(
         }
         queue.finish();
         pool.wait(queue);
+        if !woke_any {
+            // No worker ran to signal `pool.idle`, and `pool.wait` just established quiescence (all workers idle and queue
+            // empty). Restore the manual-reset idle event so a later native wait cannot block on it.
+            _ = SetEvent(pool.idle);
+        }
     }
     IS_BUSY.store(false, Ordering::Release);
 }
