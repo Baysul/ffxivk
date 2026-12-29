@@ -14,7 +14,44 @@ use ffxivk_gpu::{
     memory::Slice,
     pool::{BufferPiece, Image},
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicI8, Ordering},
+    },
+};
+
+/// Checks whether the first four `[x, y, u, v]` vertices form a triangle strip covering `[0, 1] x [0, 1]` with identical
+/// position and texture coordinates. Returns `-1` for counter-clockwise, `1` for clockwise (in top-down screen space), or
+/// `0` otherwise.
+pub(crate) fn unit_quad_winding(data: &[u8]) -> i8 {
+    let Some(bytes) = data.get(..64) else {
+        return 0;
+    };
+    let (chunks, _) = bytes.as_chunks::<16>();
+    let mut v = [[0.0_f32; 2]; 4];
+    for (slot, chunk) in v.iter_mut().zip(chunks) {
+        let f = |at: usize| f32::from_le_bytes(chunk[at..at + 4].try_into().unwrap());
+        let [x, y, u, t] = [f(0), f(4), f(8), f(12)];
+        if x != u || y != t || !matches!(x, 0.0 | 1.0) || !matches!(y, 0.0 | 1.0) {
+            return 0;
+        }
+        *slot = [x, y];
+    }
+    let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let a = cross(v[0], v[1], v[2]);
+    let b = cross(v[2], v[1], v[3]);
+    if a == 1.0 && b == 1.0 {
+        1
+    } else if a == -1.0 && b == -1.0 {
+        -1
+    } else {
+        0
+    }
+}
 
 /// `ID3D11Buffer`
 pub struct Buffer {
@@ -41,6 +78,8 @@ pub struct Buffer {
     /// The descriptor that shows all of it as constants.
     pub(crate) constants: Held<Option<Shown>>,
     pub(crate) uses: Held<Uses>,
+    /// Non-zero if this immutable buffer starts with a `[0, 1] x [0, 1]` quad strip (`[x, y, u, v]`): `-1` CCW, `1` CW.
+    pub(crate) unit_quad: AtomicI8,
 }
 
 /// The descriptor of a part of a buffer.
@@ -57,11 +96,17 @@ impl Buffer {
         Ok(place.ok_or("a buffer without a place")?.slice)
     }
 
+    /// Non-zero if this buffer still holds its initial `[0, 1] x [0, 1]` quad strip (`-1` CCW, `1` CW in screen space).
+    pub fn unit_quad(&self) -> i8 {
+        self.unit_quad.load(Ordering::Relaxed)
+    }
+
     /// Gives it a new place, for new contents. What was recorded before still sees the old ones.
     pub fn renew(&self, turn: &mut Turn) -> Result<Slice> {
         if self.is_unordered || self.is_staging {
             return Err("new contents for a buffer that has to stay where it is".into());
         }
+        self.unit_quad.store(0, Ordering::Relaxed);
         /// Enough for one change in each of the frames that the GPU can be working on.
         const MOST: usize = 4;
         let spent = self.spent.get_mut(turn);
@@ -92,6 +137,10 @@ impl Buffer {
         }
         // SAFETY: the place is new.
         unsafe { self.renew(turn)?.write(data) };
+        if self.home == Home::Lasting && !self.is_unordered {
+            self.unit_quad
+                .store(unit_quad_winding(data), Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -100,9 +149,9 @@ impl Buffer {
         let old = self.slice(turn)?;
         let new = self.renew(turn)?;
         // SAFETY: the GPU never wrote to the old place, which stays until the GPU is done with this frame. The new one is
-        // new.
+        // new, distinct, and of the same size.
         unsafe {
-            new.write(old.read());
+            new.copy_from(old);
             new.after(start.into()).write(data);
         }
         Ok(())
@@ -110,6 +159,7 @@ impl Buffer {
 
     /// From now on, the GPU writes to it. Nobody noted who has been reading it so far, so it moves to a new place.
     pub(crate) fn let_gpu_write(&self, turn: &mut Turn, keeps_contents: bool) -> Result<()> {
+        self.unit_quad.store(0, Ordering::Relaxed);
         if *self.is_written.get(turn) || self.is_staging {
             return Ok(());
         }
@@ -407,6 +457,14 @@ impl Target {
     pub const fn texture(&self) -> &Arc<Texture> {
         &self.texture
     }
+
+    pub const fn format(&self) -> vk::Format {
+        self.attachment.format
+    }
+
+    pub const fn extent(&self) -> [u32; 2] {
+        [self.attachment.extent.width, self.attachment.extent.height]
+    }
 }
 
 impl View {
@@ -415,6 +473,22 @@ impl View {
         match self {
             Self::Texture(view) => Some(&view.texture),
             Self::Buffer(_) => None,
+        }
+    }
+
+    /// The format that a texture view exposes.
+    pub const fn format(&self) -> Option<vk::Format> {
+        match self {
+            Self::Texture(view) => Some(view.format),
+            Self::Buffer(_) => None,
+        }
+    }
+
+    /// The buffer that it shows a part of.
+    pub fn buffer(&self) -> Option<&Arc<Buffer>> {
+        match self {
+            Self::Buffer(view) => Some(&view.buffer),
+            Self::Texture(_) => None,
         }
     }
 }

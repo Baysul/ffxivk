@@ -61,6 +61,19 @@ impl Slice {
         }
     }
 
+    /// Copies bytes from another slice without creating a Rust slice reference to memory that may be uninitialised.
+    ///
+    /// # Safety
+    /// Neither slice is in use by the GPU for writing, they do not overlap, both are mapped, and `source.size <= self.size`.
+    pub unsafe fn copy_from(&self, source: Self) {
+        assert!(source.size <= self.size && !self.mapped.is_null() && !source.mapped.is_null());
+        // SAFETY: the caller guarantees both slices are mapped, non-overlapping, and ready.
+        unsafe {
+            self.mapped
+                .copy_from_nonoverlapping(source.mapped, source.size as usize);
+        }
+    }
+
     /// # Safety
     /// The GPU is not writing to this part, and it is in [`Memory::Cached`], or in [`Memory::Upload`], where this is
     /// slow.

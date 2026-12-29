@@ -11,10 +11,30 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// Pieces are counted in this many bytes, which is enough for constants, vertices, indices, storage and copies of any
 /// format.
 const UNIT: vk::DeviceSize = 256;
-/// One small piece that stays keeps a whole block, so blocks are not larger than they have to be.
-const BLOCK: vk::DeviceSize = 64 << 20;
-/// What is larger than this gets a block of its own.
-const LARGE: vk::DeviceSize = 16 << 20;
+/// How a pool gets its memory.
+#[derive(Clone, Copy)]
+struct Habit {
+    /// The size of a block with room for many pieces. One small piece that stays keeps a whole block, so blocks are not larger
+    /// than they have to be.
+    block: vk::DeviceSize,
+    /// What is larger than this gets a block of its own.
+    large: vk::DeviceSize,
+    /// How many empty blocks stay for what comes next.
+    spare: usize,
+}
+
+const OF_GPU: Habit = Habit {
+    block: 64 << 20,
+    large: 16 << 20,
+    spare: 1,
+};
+/// Linux takes long to find memory of the CPU for the GPU, and lets nobody give work to the GPU in the meantime. On a machine
+/// that had been running for a while, that was up to 400 ms for 64 MB, and 137 ms for 3.5 MB. So this asks rarely.
+const OF_CPU: Habit = Habit {
+    block: 32 << 20,
+    large: 16 << 20,
+    spare: 2,
+};
 
 /// Where a piece is, for giving it back.
 #[derive(Clone, Copy)]
@@ -35,12 +55,16 @@ struct Shared<T> {
 
 /// Blocks of memory of one kind.
 struct Blocks<T> {
+    habit: Habit,
     blocks: Vec<Option<Shared<T>>>,
 }
 
 impl<T: Copy> Blocks<T> {
-    const fn new() -> Self {
-        Self { blocks: Vec::new() }
+    const fn new(habit: Habit) -> Self {
+        Self {
+            habit,
+            blocks: Vec::new(),
+        }
     }
 
     /// A piece of a block that `fits` accepts, with the block and the offset of the piece in it. `make` makes a new block
@@ -55,7 +79,7 @@ impl<T: Copy> Blocks<T> {
         if size == 0 {
             return Err("nothing to make room for".into());
         }
-        if size > LARGE {
+        if size > self.habit.large {
             let block = make(size)?;
             let place = Place {
                 block: self.add(Shared {
@@ -88,14 +112,14 @@ impl<T: Copy> Blocks<T> {
                 return Ok((shared.block, offset_of(allocation), place));
             }
         }
-        let mut allocator = Allocator::new((BLOCK / UNIT) as u32);
+        let mut allocator = Allocator::new((self.habit.block / UNIT) as u32);
         let allocation = allocator.allocate(units);
         let allocation = allocation.ok_or("a piece that is larger than a block")?;
-        let block = make(BLOCK)?;
+        let block = make(self.habit.block)?;
         let place = Place {
             block: self.add(Shared {
                 block,
-                size: BLOCK,
+                size: self.habit.block,
                 allocator: Some(allocator),
                 pieces: 1,
             }),
@@ -115,7 +139,7 @@ impl<T: Copy> Blocks<T> {
         index
     }
 
-    /// Returns the block if nothing is left in it. One empty block stays for what comes next.
+    /// Returns the block if nothing is left in it, and enough others are empty.
     fn give_back(&mut self, place: Place) -> Option<T> {
         let shared = self.blocks[place.block].as_mut()?;
         shared.pieces -= 1;
@@ -128,7 +152,7 @@ impl<T: Copy> Blocks<T> {
                 .flatten()
                 .filter(|shared| is_empty(shared))
                 .count()
-                < 2
+                <= self.habit.spare
             {
                 return None;
             }
@@ -165,10 +189,14 @@ pub struct BufferPool {
 
 impl BufferPool {
     pub const fn new(gpu: &'static Gpu, memory: Memory) -> Self {
+        let habit = match memory {
+            Memory::Cached => OF_CPU,
+            Memory::Device | Memory::Upload => OF_GPU,
+        };
         Self {
             gpu,
             memory,
-            blocks: Mutex::new(Blocks::new()),
+            blocks: Mutex::new(Blocks::new(habit)),
         }
     }
 
@@ -219,7 +247,7 @@ impl ImagePool {
     pub const fn new(gpu: &'static Gpu) -> Self {
         Self {
             gpu,
-            blocks: Mutex::new(Blocks::new()),
+            blocks: Mutex::new(Blocks::new(OF_GPU)),
         }
     }
 

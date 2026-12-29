@@ -189,7 +189,8 @@ impl Builder {
 
     /// Whether draws count for a query now.
     pub fn is_counting(&self) -> bool {
-        !self.occlusion.active.is_empty()
+        let mut active = self.occlusion.active.iter();
+        active.any(|query| query.strong_count() != 0)
     }
 
     /// The game's memory can be different from now on.
@@ -665,6 +666,9 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
     ) -> Result<&'static VertexInput> {
         let object = bound.stages[Stage::Vertex as usize].shader;
         let shader = self.objects.shader(object).ok_or("no vertex shader")?;
+        if shader.stage != Stage::Vertex {
+            return Err("not a vertex shader".into());
+        }
         // Shaders without inputs need no layout.
         let layout_address = layout.map_or(0, |layout| std::ptr::from_ref(layout).addr());
         let key = (std::ptr::from_ref(shader).addr(), layout_address);
@@ -689,6 +693,9 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
             return Ok(input);
         }
         let shader = self.objects.shader(object).ok_or("no vertex shader")?;
+        if shader.stage != Stage::Vertex {
+            return Err("not a vertex shader".into());
+        }
         let elements = input::elements(
             self.memory,
             bound.declaration,
@@ -707,6 +714,9 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
             return Ok(None);
         }
         let shader = self.objects.shader(object).ok_or("a shader is missing")?;
+        if shader.stage != stage {
+            return Err("a shader of another stage".into());
+        }
         shader.program(self.builder.device, &[]).map(Some)
     }
 
@@ -1312,6 +1322,11 @@ impl<M, O> Building<'_, M, O> {
 }
 
 impl<M: Memory, O: Objects> Building<'_, M, O> {
+    /// Like [`Renderer::draw`], and checks that the pipeline compiled before keeping the draw.
+    pub fn draw_checked(&mut self, bound: &Bound, counts: context::Draw) -> Result<()> {
+        self.draw_with(bound, States::Packed, counts, 0, true)
+    }
+
     /// A draw whose states do not come from the engine.
     pub fn draw_own(
         &mut self,
@@ -1320,7 +1335,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         counts: context::Draw,
         first_instance: u32,
     ) -> Result<()> {
-        self.draw_with(bound, States::Own(own), counts, first_instance)
+        self.draw_with(bound, States::Own(own), counts, first_instance, false)
     }
 
     /// The same for a dispatch.
@@ -1415,6 +1430,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         states: States<'_>,
         counts: context::Draw,
         first_instance: u32,
+        checks_pipeline: bool,
     ) -> Result<()> {
         let has_target = |view: &Address| !view.is_null();
         if !has_target(&bound.depth) && !bound.targets[..bound.target_count].iter().any(has_target)
@@ -1425,6 +1441,9 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         let (targets, depth_format) = self.render_to(bound)?;
         let rasterizer = states.rasterizer(bound);
         let pipeline = self.graphics(bound, states, &targets, &rasterizer)?;
+        if checks_pipeline {
+            pipeline.handle()?;
+        }
         let depth_stencil = states.depth_stencil(bound);
         let fixed = self.fixed(depth_stencil, &rasterizer, depth_format)?;
         let (push, first_word) = self.push(bound, states, pipeline)?;
@@ -1563,7 +1582,7 @@ impl<M: Memory, O: Objects> Renderer for Building<'_, M, O> {
     type Error = Box<dyn std::error::Error>;
 
     fn draw(&mut self, bound: &Bound, counts: context::Draw) -> Result<()> {
-        self.draw_with(bound, States::Packed, counts, 0)
+        self.draw_with(bound, States::Packed, counts, 0, false)
     }
 
     fn dispatch(&mut self, bound: &Bound, groups: context::Groups) -> Result<()> {

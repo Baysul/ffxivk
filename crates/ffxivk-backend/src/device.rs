@@ -10,7 +10,7 @@ use crate::{
     query,
     resource::{
         Attachment, Buffer, BufferView, Rounding, Shows, Staging, Target, Texture, TextureView,
-        View,
+        View, unit_quad_winding,
     },
     shader::{Checksum, Shader},
     state,
@@ -38,7 +38,7 @@ use std::{
     any::Any,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI8, AtomicU64, Ordering},
     },
 };
 
@@ -81,7 +81,7 @@ pub(crate) enum Home {
     /// The same two in the CPU's memory.
     LastingCached,
     ChangingCached,
-    /// In the CPU's memory, until the GPU copied it.
+    /// In the GPU's memory, until it is copied to a texture.
     Filling,
 }
 
@@ -101,8 +101,9 @@ impl Home {
 
     const fn memory(self) -> Memory {
         match self {
-            Self::Lasting | Self::Changing => Memory::Upload,
-            Self::LastingCached | Self::ChangingCached | Self::Filling => Memory::Cached,
+            // Textures come and go all the time, and the CPU's memory takes long to get. The game would have to wait for it.
+            Self::Lasting | Self::Changing | Self::Filling => Memory::Upload,
+            Self::LastingCached | Self::ChangingCached => Memory::Cached,
         }
     }
 }
@@ -403,7 +404,6 @@ impl Device {
 
     /// The same, with data in the form that [`Texture::copies`] describes.
     pub fn fill_with(&self, texture: &Texture, data: &[u8]) -> Result<()> {
-        // Most textures are only filled once, so this does not take up the GPU's memory.
         let piece = self.pool(Home::Filling).take(data.len() as u64)?;
         let slice = piece.slice;
         // SAFETY: the piece is new.
@@ -480,6 +480,11 @@ impl Device {
             // SAFETY: the piece is new.
             unsafe { piece.slice.write(data) };
         }
+        let unit_quad = if home == Home::Lasting && !is_unordered {
+            data.map_or(0, unit_quad_winding)
+        } else {
+            0
+        };
         Ok(Buffer {
             device: self,
             home,
@@ -493,6 +498,7 @@ impl Device {
             spent: Held::default(),
             constants: Held::default(),
             uses: Held::default(),
+            unit_quad: AtomicI8::new(unit_quad),
         })
     }
 
