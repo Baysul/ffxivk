@@ -7,6 +7,7 @@
 #![cfg(windows)]
 
 mod context;
+mod control;
 mod deferred;
 mod device;
 mod dlss;
@@ -80,11 +81,11 @@ fn is_for_all() -> bool {
 /// Whether the engine gets our version of a part that has nothing to do with drawing. `FFXIVK_ENGINE` has the names of those
 /// that it does not get, with commas between them, or `off` for all.
 fn is_wanted_in_engine(name: &str) -> bool {
-    !std::env::var("FFXIVK_ENGINE").is_ok_and(|unwanted| {
-        unwanted
-            .split(',')
-            .any(|part| part == name || part == "off")
-    })
+    !std::env::var("FFXIVK_ENGINE").is_ok_and(|unwanted| is_named(&unwanted, name))
+}
+
+fn is_named(names: &str, name: &str) -> bool {
+    names.split(',').any(|part| part == name || part == "off")
 }
 
 /// The Vulkan device behind an adapter. Its description would be enough if OptiScaler did not tell the game that it is
@@ -132,6 +133,9 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
                 Err(error) => log::write(format_args!("engine: {name} stay as they are: {error}")),
             }
         }
+    }
+    if let Err(error) = control::start() {
+        log::write(format_args!("nothing can be changed from outside: {error}"));
     }
     Ok(())
 }

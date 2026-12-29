@@ -5,6 +5,7 @@
 //!
 //! There is one entry for the whole list in the engine's queue. Each worker that takes it runs tasks until none is left.
 
+use crate::Switch;
 use ffxivk_core::{
     program::{JUMP, Result, Searched, same},
     signature::Check,
@@ -130,6 +131,7 @@ unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+pub static SWITCH: Switch = Switch::new();
 
 /// On a cache line of its own, because several threads write to it all the time.
 #[repr(align(64))]
@@ -521,7 +523,7 @@ unsafe extern "system" fn execute(
     count: u32,
 ) {
     let engine = ENGINE.get().expect("it is there before this is called");
-    if i32::try_from(count).is_err() || IS_BUSY.swap(true, Ordering::Acquire) {
+    if !SWITCH.is_on() || i32::try_from(count).is_err() || IS_BUSY.swap(true, Ordering::Acquire) {
         // SAFETY: this is the function for these arguments.
         unsafe { (engine.execute)(manager, delta_time, tasks, count) };
         return;

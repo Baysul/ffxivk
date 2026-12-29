@@ -30,7 +30,7 @@ struct Shared {
     sums: Mutex<FxHashMap<String, Sum>>,
 }
 
-/// Off until somebody turns it on.
+/// Off until somebody turns it on, which can also be while the game runs.
 #[derive(Default)]
 pub struct GpuTimes {
     is_on: AtomicBool,
@@ -38,8 +38,12 @@ pub struct GpuTimes {
 }
 
 impl GpuTimes {
-    pub fn turn_on(&self) {
-        self.is_on.store(true, Ordering::Relaxed);
+    pub fn turn(&self, is_on: bool) {
+        self.is_on.store(is_on, Ordering::Relaxed);
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.is_on.load(Ordering::Relaxed)
     }
 
     /// What is known since the last time, the longest first.
@@ -59,7 +63,7 @@ impl GpuTimes {
         gpu: &'static Gpu,
         commands: vk::CommandBuffer,
     ) -> Result<Option<Laps>> {
-        if !self.is_on.load(Ordering::Relaxed) {
+        if !self.is_on() {
             return Ok(None);
         }
         let idle = lock(&self.shared.idle).pop();

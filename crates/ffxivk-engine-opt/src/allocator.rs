@@ -2,6 +2,7 @@
 //! more than 100,000 times a second in a crowd, and each time wait for one or two locks. This gives them memory from
 //! mimalloc instead, where every thread has its own.
 
+use crate::Switch;
 use ffxivk_core::{
     program::{Result, Searched},
     signature::Check,
@@ -42,6 +43,8 @@ struct Engine {
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+/// Only for new memory. What was allocated before goes back to where it is from.
+pub static SWITCH: Switch = Switch::new();
 
 fn engine() -> &'static Engine {
     ENGINE.get().expect("it is there before this is called")
@@ -74,7 +77,7 @@ unsafe extern "system" fn allocate(
     alignment: usize,
 ) -> *mut c_void {
     let wanted = alignment.max(ALIGNMENT);
-    if wanted.is_power_of_two() {
+    if SWITCH.is_on() && wanted.is_power_of_two() {
         // SAFETY: the alignment is valid.
         let memory = quietly(|| unsafe { mi_malloc_aligned(size, wanted) });
         if !memory.is_null() {

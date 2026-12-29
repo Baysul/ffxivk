@@ -1,8 +1,9 @@
 //! Where the time goes. The log gets a line about the render thread every few seconds, unless `FFXIVK_TIMES=0` is set. With
-//! `FFXIVK_TIMES=gpu`, it gets one every second, and the steps that the GPU spends the most time on.
+//! `FFXIVK_TIMES=gpu`, it gets one every second, and the steps that the GPU spends the most time on. Both can also change while
+//! the game runs, see [`control`](crate::control).
 
-use crate::log;
-use ffxivk_backend::{Device, pipelines::take_waits};
+use crate::{control, log};
+use ffxivk_backend::{Device, device::FRAMES, pipelines::take_waits};
 use std::time::{Duration, Instant};
 
 /// What the render thread does.
@@ -23,14 +24,25 @@ pub enum Part {
 const NAMES: [&str; 5] = ["build", "record", "submit", "wait", "image"];
 const EVERY: Duration = Duration::from_secs(5);
 /// A scene can change a lot in five seconds.
-const EVERY_WITH_STEPS: Duration = Duration::from_secs(1);
+const EVERY_WHEN_WATCHED: Duration = Duration::from_secs(1);
 /// How many kinds of steps the log gets.
 const MOST_STEPS: usize = 60;
+
+/// How many frames after a change do not count. The GPU times of a frame are only known when the GPU is done with it, so until
+/// then, those of frames from before the change arrive.
+const SETTLING: u32 = FRAMES + 1;
+
+fn has_steps_from_start() -> bool {
+    std::env::var_os("FFXIVK_TIMES").is_some_and(|wanted| wanted == "gpu")
+}
 
 pub struct Times {
     device: &'static Device,
     is_on: bool,
-    every: Duration,
+    /// Whether somebody measures now.
+    is_watched: bool,
+    /// How many of the next frames do not count.
+    settling: u32,
     since: Instant,
     parts: Parts,
     /// The end of the last frame, and what the one after it did so far.
@@ -45,15 +57,12 @@ type Parts = [Duration; NAMES.len()];
 
 impl Times {
     pub fn new(device: &'static Device) -> Self {
-        let wanted = std::env::var_os("FFXIVK_TIMES");
-        let has_steps = wanted.as_ref().is_some_and(|wanted| wanted == "gpu");
-        if has_steps {
-            device.gpu_times.turn_on();
-        }
+        device.gpu_times.turn(has_steps_from_start());
         Self {
             device,
-            is_on: wanted.is_none_or(|wanted| wanted != "0"),
-            every: if has_steps { EVERY_WITH_STEPS } else { EVERY },
+            is_on: std::env::var_os("FFXIVK_TIMES").is_none_or(|wanted| wanted != "0"),
+            is_watched: false,
+            settling: 0,
             since: Instant::now(),
             parts: Parts::default(),
             last: Instant::now(),
@@ -72,6 +81,24 @@ impl Times {
         let took = self.last.elapsed();
         self.last = Instant::now();
         let current = std::mem::take(&mut self.current);
+        if let Some(wanted) = control::next() {
+            wanted.choose_engine();
+            let has_steps = wanted.has_gpu_times || has_steps_from_start();
+            self.device.gpu_times.turn(has_steps);
+            self.is_watched = wanted.is_watched;
+            self.settling = SETTLING;
+            return;
+        }
+        if self.settling > 0 {
+            self.settling -= 1;
+            if self.settling == 0 {
+                self.device.gpu_times.take();
+                self.device.take_moved();
+                take_waits();
+                self.restart();
+            }
+            return;
+        }
         for (all, part) in self.parts.iter_mut().zip(current) {
             *all += part;
         }
@@ -80,10 +107,15 @@ impl Times {
             self.longest = (took, current);
         }
         let elapsed = self.since.elapsed();
-        if elapsed < self.every {
+        let every = if self.is_watched || self.device.gpu_times.is_on() {
+            EVERY_WHEN_WATCHED
+        } else {
+            EVERY
+        };
+        if elapsed < every {
             return;
         }
-        if self.is_on {
+        if self.is_on || self.is_watched {
             let milliseconds = |time: Duration| time.as_secs_f64() * 1000.0;
             let list = |parts: Parts| {
                 let parts = NAMES.iter().zip(parts);
@@ -131,6 +163,10 @@ impl Times {
                 }
             }
         }
+        self.restart();
+    }
+
+    fn restart(&mut self) {
         self.since = Instant::now();
         self.frames.clear();
         self.parts = Parts::default();

@@ -18,10 +18,13 @@ struct Log {
     seen: HashSet<String>,
 }
 
+pub fn path() -> PathBuf {
+    std::env::var_os("FFXIVK_LOG").map_or_else(|| "ffxivk.log".into(), PathBuf::from)
+}
+
 static LOG: LazyLock<Mutex<Log>> = LazyLock::new(|| {
-    let path = std::env::var_os("FFXIVK_LOG").map_or_else(|| "ffxivk.log".into(), PathBuf::from);
     Mutex::new(Log {
-        file: File::create(path).ok(),
+        file: File::create(path()).ok(),
         start: Instant::now(),
         seen: HashSet::new(),
     })

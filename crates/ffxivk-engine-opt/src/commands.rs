@@ -2,6 +2,7 @@
 //! The engine copies them twice and then sorts them with a merge sort. This is a radix sort whose first pass is the copy.
 //! Both keep the order of commands with the same key, so there is only one possible result.
 
+use crate::Switch;
 use ffxivk_core::{
     program::{CALL, Result, Searched, same},
     signature::Check,
@@ -153,6 +154,7 @@ type Gather =
     unsafe extern "system" fn(*const c_void, *mut u32, u32, *mut Command, u32) -> *mut Command;
 
 static ENGINE: OnceLock<Gather> = OnceLock::new();
+pub static SWITCH: Switch = Switch::new();
 
 /// # Safety
 /// The arguments are those of the engine's function.
@@ -163,6 +165,11 @@ unsafe extern "system" fn gather(
     output: *mut Command,
     capacity: u32,
 ) -> *mut Command {
+    let engine = ENGINE.get().expect("it is there before this is called");
+    if !SWITCH.is_on() {
+        // SAFETY: this is the function for these arguments.
+        return unsafe { engine(context, count, list, output, capacity) };
+    }
     let index = list as usize;
     // SAFETY: the caller guarantees the context with this list, whose blocks are in a chain, and the room for the output.
     unsafe {
@@ -173,7 +180,6 @@ unsafe extern "system" fn gather(
         }
         let blocks = list.block_count.checked_mul(BLOCK as u32);
         let Some(used) = blocks.and_then(|all| all.checked_sub(list.unused)) else {
-            let engine = ENGINE.get().expect("it is there before this is called");
             return engine(context, count, index as u32, output, capacity);
         };
         *count = used;

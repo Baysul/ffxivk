@@ -2,6 +2,7 @@
 //! date before that, and the engine finds them by looking at every bone that comes after it, one by one. Plugins that go
 //! through whole skeletons call it tens of thousands of times a frame. This looks at 16 bones at once.
 
+use crate::Switch;
 use ffxivk_core::{
     program::{JUMP, Result, Searched, same},
     signature::Check,
@@ -68,6 +69,7 @@ struct Engine {
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+pub static SWITCH: Switch = Switch::new();
 
 const TOGETHER: usize = 16;
 
@@ -103,7 +105,7 @@ unsafe fn open(engine: &Engine, pose: *mut Pose, bone: usize) {
 /// The arguments are those of the engine's function.
 unsafe extern "system" fn access(pose: *mut Pose, bone: i32, propagate: i32) -> *mut Transform {
     let engine = ENGINE.get().expect("it is there before this is called");
-    let (Ok(parent), 0) = (i16::try_from(bone), propagate) else {
+    let (Ok(parent), 0, true) = (i16::try_from(bone), propagate, SWITCH.is_on()) else {
         // SAFETY: this is the function for these arguments.
         return unsafe { (engine.access)(pose, bone, propagate) };
     };

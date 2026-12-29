@@ -5,7 +5,10 @@
 //! All of it keeps the order of the engine's operations, and its products with 0 and 1, because they decide how the results
 //! are rounded and the sign of zeros. They are the same bit for bit. Fused operations would round differently.
 
-use crate::poses::{Calculate, MODEL_IS_OLD, Pose, Transform};
+use crate::{
+    Switch,
+    poses::{Calculate, MODEL_IS_OLD, Pose, Transform},
+};
 use ffxivk_core::{
     program::{Program, Result, Searched},
     signature::Check,
@@ -96,9 +99,11 @@ type Unmap = unsafe extern "system" fn(*mut c_void);
 /// Writes the rotation of a quaternion to a matrix.
 type Rotate = unsafe extern "system" fn(*mut Matrix, *const [f32; 4]);
 type Multiply = unsafe extern "system" fn(*mut Matrix, *const Matrix, *const Matrix);
+type Upload = unsafe extern "system" fn(*mut Part);
 
-/// What the engine's function uses, found through its code.
+/// The engine's function, and what it uses, found through its code.
 struct Engine {
+    upload: Upload,
     map: Map,
     unmap: Unmap,
     rotate: Rotate,
@@ -117,6 +122,7 @@ unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+pub static SWITCH: Switch = Switch::new();
 
 impl Engine {
     /// Where a bone is in the model.
@@ -344,6 +350,11 @@ unsafe fn write(
 /// The engine runs this as the task of this part.
 unsafe extern "system" fn upload(part: *mut Part) {
     let engine = ENGINE.get().expect("it is there before this is called");
+    if !SWITCH.is_on() {
+        // SAFETY: this is the function for this task.
+        unsafe { (engine.upload)(part) };
+        return;
+    }
     // SAFETY: the engine guarantees the part. The order is that of its own function: it reads which skeleton it is before
     // it updates that.
     unsafe {
@@ -468,6 +479,7 @@ pub unsafe fn install(program: &Searched) -> Result<()> {
     // SAFETY: these are the functions and the data that the engine's function uses for this.
     let engine = unsafe {
         Engine {
+            upload: transmute::<*mut u8, Upload>(program.at(function)),
             map: transmute::<*mut u8, Map>(program.at(map)),
             unmap: transmute::<*mut u8, Unmap>(program.at(at(0x5B8)?)),
             rotate: transmute::<*mut u8, Rotate>(program.at(at(0x1D8)?)),
