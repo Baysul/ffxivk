@@ -13,17 +13,45 @@ It is still in development, so expect bugs.
 - Final Fantasy XIV, installed and running through Proton
 - An AMD graphics card with up-to-date drivers. So far, it has only been tested on a Radeon RX 6700 XT.
 
-## Install
+## Build
 
-There are no downloads yet, so you have to build it yourself. You need [Rust](https://rustup.rs), MinGW-w64 and shaderc.
+There are no downloads yet, so you have to build ffxivk yourself. You need Git, [Rust](https://rustup.rs), MinGW-w64 and shaderc. On Arch Linux, the last two are the packages `mingw-w64-gcc` and `shaderc`.
+
+**1. Get the code and build the renderer.**
 
 ```sh
+git clone https://github.com/Baysul/ffxivk
+cd ffxivk
 cargo build --release --target x86_64-pc-windows-gnu -p ffxivk-d3d11
 ```
 
-This makes `d3d11.dll` in `target/x86_64-pc-windows-gnu/release`. You also need `ffxivk_dxbc.dll`, which is built separately from [dxbc-spirv](https://github.com/doitsujin/dxbc-spirv) and the files in [`crates/ffxivk-shaders/shim`](crates/ffxivk-shaders/shim).
+**2. Build the shader compiler.** The last command takes a minute or two and shows nothing while it works.
 
-Put both files in one folder and give that folder to the [ffxivk launcher](https://github.com/Baysul/ffxivklauncher). It does the rest.
+```sh
+git clone https://github.com/doitsujin/dxbc-spirv target/dxbc-spirv
+cd target/dxbc-spirv
+git checkout d82d9ea
+git submodule update --init
+git apply ../../crates/ffxivk-shaders/shim/*.patch
+x86_64-w64-mingw32-g++ -std=c++17 -O3 -DNDEBUG -shared -static -s \
+    -DDXBC_SPV_ENABLE_SM5 -DDXBC_SPV_ENABLE_SPIRV \
+    -I. -Isubmodules/spirv_headers/include \
+    ../../crates/ffxivk-shaders/shim/dxbc_spirv.cpp \
+    {dxbc,ir,ir/passes,spirv,util}/*.cpp \
+    -o ../x86_64-pc-windows-gnu/release/ffxivk_dxbc.dll
+```
+
+You now have `d3d11.dll` and `ffxivk_dxbc.dll` in `target/x86_64-pc-windows-gnu/release`.
+
+## Install
+
+Get the [ffxivk launcher](https://github.com/Baysul/ffxivklauncher). In its folder, run this with the path to your ffxivk folder:
+
+```sh
+scripts/stage-renderer.sh /path/to/ffxivk/target/x86_64-pc-windows-gnu/release
+```
+
+The launcher uses ffxivk the next time you start the game.
 
 ## If something goes wrong
 
@@ -33,7 +61,7 @@ To switch ffxivk off yourself, start the game with `FFXIVK=dxvk`.
 
 ## License
 
-GPL-3.0-or-later
+[GPL-3.0-or-later](LICENSE)
 
 ---
 
