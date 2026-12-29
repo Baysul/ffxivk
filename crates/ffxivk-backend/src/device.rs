@@ -725,6 +725,8 @@ impl Device {
             slice: Held::new(piece.slice),
             place: Held::new(Some(piece)),
             spent: Held::default(),
+            left: Held::default(),
+            former: Held::default(),
             constants: Held::default(),
             uses: Held::default(),
             unit_quad: AtomicI8::new(unit_quad),
@@ -1087,6 +1089,7 @@ impl Device {
             first,
             size: u64::from(count) * stride,
             shown: Held::default(),
+            former: Held::default(),
         }))
     }
 

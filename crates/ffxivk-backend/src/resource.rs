@@ -81,6 +81,10 @@ pub struct Buffer {
     /// Earlier places with the last frame that can use them, the oldest first. Buffers that change in each frame go around in
     /// them.
     pub(crate) spent: Held<VecDeque<(u64, BufferPiece)>>,
+    /// How many places it had that can be somebody else's by now.
+    pub(crate) left: Held<u32>,
+    /// What `constants` was in the other places.
+    pub(crate) former: Held<Former>,
     pub(crate) uses: Held<Uses>,
     /// Non-zero if this immutable buffer starts with a `[0, 1] x [0, 1]` quad strip (`[x, y, u, v]`): `-1` CCW, `1` CW.
     pub(crate) unit_quad: AtomicI8,
@@ -92,6 +96,52 @@ pub struct Shown {
     /// Where the buffer was when this was written.
     address: vk::DeviceAddress,
     number: u32,
+}
+
+/// The descriptors for the other places that a buffer goes around in. It gets new contents in every frame, and mostly gets back
+/// to a place that it had, so this saves writing a new descriptor each time.
+#[derive(Default)]
+pub(crate) struct Former {
+    shown: Vec<Shown>,
+    /// [`Buffer::left`] when these were in use. All of the places are still the buffer's if it is the same now.
+    left: u32,
+}
+
+impl Former {
+    /// The descriptor for `range`, which is a part of a buffer that is at `address` now. It takes the place of `last`, which is
+    /// for another address.
+    fn swap(
+        &mut self,
+        device: &Device,
+        last: &mut Option<Shown>,
+        left: u32,
+        address: vk::DeviceAddress,
+        (range, kind): (vk::DeviceAddressRangeEXT, vk::DescriptorType),
+    ) -> Result<u32> {
+        if self.left != left {
+            self.left = left;
+            self.shown.extend(last.take());
+            device.discard(self.garbage());
+        }
+        let known = self.shown.iter().position(|shown| shown.address == address);
+        let new = match known {
+            Some(at) => self.shown.swap_remove(at),
+            None => Shown {
+                address,
+                // SAFETY: the range is a part of the buffer, whose memory allows every use. It stays until the GPU is done with
+                // every frame that this descriptor is used in, because that is only while the buffer is there.
+                number: unsafe { device.heaps.buffer(range, kind) }?,
+            },
+        };
+        self.shown.extend(last.replace(new));
+        Ok(new.number)
+    }
+
+    fn garbage(&mut self) -> impl Iterator<Item = Garbage> {
+        self.shown
+            .drain(..)
+            .map(|shown| Garbage::Descriptor(shown.number))
+    }
 }
 
 impl Buffer {
@@ -129,6 +179,8 @@ impl Buffer {
                 spent.push_back((self.device.current(), old));
             } else {
                 self.device.discard([Garbage::Buffer(self.home, old)]);
+                let left = self.left.get_mut(turn);
+                *left = left.wrapping_add(1);
             }
         }
         Ok(slice)
@@ -179,13 +231,24 @@ impl Buffer {
     /// The number of the descriptor that shows it as constants.
     pub(crate) fn constants(&self, turn: &mut Turn) -> Result<u32> {
         let slice = self.slice(turn);
+        let mut last = *self.constants.get(turn);
+        if let Some(shown) = last.filter(|shown| shown.address == slice.address) {
+            return Ok(shown.number);
+        }
         let whole = vk::DeviceAddressRangeEXT {
             address: slice.address,
             size: slice.size,
         };
-        let shown = self.constants.get_mut(turn);
-        self.device
-            .show(shown, slice, whole, vk::DescriptorType::UNIFORM_BUFFER)
+        let left = *self.left.get(turn);
+        let number = self.former.get_mut(turn).swap(
+            self.device,
+            &mut last,
+            left,
+            slice.address,
+            (whole, vk::DescriptorType::UNIFORM_BUFFER),
+        );
+        *self.constants.get_mut(turn) = last;
+        number
     }
 }
 
@@ -195,6 +258,7 @@ impl Drop for Buffer {
         let place = std::mem::take(&mut self.place).into_inner();
         self.device
             .discard(shown.map(|shown| Garbage::Descriptor(shown.number)));
+        self.device.discard(self.former.alone().garbage());
         let spent = std::mem::take(&mut self.spent).into_inner();
         let pieces = place
             .into_iter()
@@ -582,6 +646,8 @@ pub struct BufferView {
     pub(crate) first: u64,
     pub(crate) size: u64,
     pub(crate) shown: Held<Option<Shown>>,
+    /// What `shown` was in the other places of the buffer.
+    pub(crate) former: Held<Former>,
 }
 
 impl BufferView {
@@ -593,21 +659,33 @@ impl BufferView {
         if size == 0 {
             return self.buffer.device.heaps.empty(kind);
         }
+        let mut last = *self.shown.get(turn);
+        if let Some(shown) = last.filter(|shown| shown.address == slice.address) {
+            return Ok(shown.number);
+        }
         let part = vk::DeviceAddressRangeEXT {
             address: slice.address + self.first,
             size,
         };
-        let shown = self.shown.get_mut(turn);
-        self.buffer.device.show(shown, slice, part, kind)
+        let left = *self.buffer.left.get(turn);
+        let number = self.former.get_mut(turn).swap(
+            self.buffer.device,
+            &mut last,
+            left,
+            slice.address,
+            (part, kind),
+        );
+        *self.shown.get_mut(turn) = last;
+        number
     }
 }
 
 impl Drop for BufferView {
     fn drop(&mut self) {
         let shown = std::mem::take(&mut self.shown).into_inner();
-        self.buffer
-            .device
-            .discard(shown.map(|shown| Garbage::Descriptor(shown.number)));
+        let device = self.buffer.device;
+        device.discard(shown.map(|shown| Garbage::Descriptor(shown.number)));
+        device.discard(self.former.alone().garbage());
     }
 }
 
@@ -634,30 +712,5 @@ impl Drop for Target {
     fn drop(&mut self) {
         let device = self.texture.device;
         device.discard([Garbage::View(self.attachment.view)]);
-    }
-}
-
-impl Device {
-    /// The number of a descriptor for `range` of the buffer that is now in `slice`. `shown` remembers it for as long as the
-    /// buffer stays there.
-    fn show(
-        &self,
-        shown: &mut Option<Shown>,
-        slice: Slice,
-        range: vk::DeviceAddressRangeEXT,
-        kind: vk::DescriptorType,
-    ) -> Result<u32> {
-        if let Some(shown) = shown.filter(|shown| shown.address == slice.address) {
-            return Ok(shown.number);
-        }
-        // SAFETY: the range is a part of the slice, whose memory allows every use. It stays until the GPU is done with every
-        // frame that this descriptor is used in, because both are thrown away together.
-        let number = unsafe { self.heaps.buffer(range, kind) }?;
-        let old = shown.replace(Shown {
-            address: slice.address,
-            number,
-        });
-        self.discard(old.map(|old| Garbage::Descriptor(old.number)));
-        Ok(number)
     }
 }
