@@ -10,6 +10,7 @@ use crate::{
     log,
     objects::{Body, address, body},
     pictures::Pictures,
+    times::Part,
 };
 use ash::{khr, vk};
 use ffxivk_backend::Result;
@@ -17,6 +18,7 @@ use ffxivk_gpu::gpu::{LAYOUT, QUEUE_FAMILY};
 use std::{
     ffi::c_void,
     sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -45,6 +47,9 @@ struct Window {
     surfaces: khr::surface::Instance,
     swap_chains: khr::swapchain::Device,
     chain: Option<Chain>,
+    /// Waiting for the GPU failed, so nobody knows for how long it uses the images that were there. They stay for good, and
+    /// so does what belongs to them.
+    is_stuck: bool,
     /// Signalled when an image can be drawn to. One for each frame that can be under way, and one more.
     acquired: Vec<vk::Semaphore>,
     presents: usize,
@@ -65,9 +70,6 @@ struct Chain {
     /// Signalled when the image is ready to be shown. One for each.
     drawn: Vec<vk::Semaphore>,
 }
-
-/// Images that a swap chain should have, if the window allows it.
-const IMAGES: u32 = 3;
 
 /// A window without any area still has a back buffer.
 fn at_least_one(mut description: DXGI_SWAP_CHAIN_DESC1) -> DXGI_SWAP_CHAIN_DESC1 {
@@ -142,6 +144,7 @@ impl Presenter {
             surfaces: khr::surface::Instance::load(gpu.entry(), gpu.instance()),
             swap_chains: khr::swapchain::Device::load(gpu.instance(), gpu.device()),
             chain: None,
+            is_stuck: false,
             acquired: Vec::new(),
             presents: 0,
             pictures: Pictures::new(),
@@ -167,29 +170,49 @@ fn semaphore() -> Result<vk::Semaphore> {
     Ok(unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?)
 }
 
+const fn is_srgb_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::A8B8G8R8_SRGB_PACK32
+            | vk::Format::R8G8B8_SRGB
+            | vk::Format::B8G8R8_SRGB
+    )
+}
+
 impl Window {
-    /// Frees the images. The GPU has to be done with them.
+    /// Waits for the GPU, and frees the images.
     fn drop_chain(&mut self) {
-        if let Some(chain) = self.chain.take() {
-            self.destroy(chain);
+        let Some(chain) = self.chain.take() else {
+            return;
+        };
+        let gpu = live().device.gpu;
+        // SAFETY: nobody else uses the queue in the meantime.
+        let waited = unsafe { gpu.device().queue_wait_idle(*gpu.queue()) };
+        if let Err(error) = waited {
+            live().lose(&error);
+            // A lost device does nothing any more.
+            self.is_stuck |= error != vk::Result::ERROR_DEVICE_LOST;
+        }
+        if !self.is_stuck {
+            // SAFETY: nothing is under way.
+            unsafe { self.destroy(chain) };
         }
     }
 
-    fn destroy(&self, chain: Chain) {
-        let gpu = live().device.gpu;
-        // SAFETY: nothing is under way after the wait.
+    /// # Safety
+    /// The GPU does not use it.
+    unsafe fn destroy(&self, chain: Chain) {
+        // SAFETY: the caller guarantees it.
         unsafe {
-            let queue = gpu.queue();
-            // A lost device does nothing any more. After any other failure, nobody knows.
-            if let Err(error) = gpu.device().queue_wait_idle(*queue)
-                && error != vk::Result::ERROR_DEVICE_LOST
-            {
-                live().lose(&error);
-                return;
-            }
             self.swap_chains.destroy_swapchain(chain.chain, None);
             for semaphore in chain.drawn {
-                gpu.device().destroy_semaphore(semaphore, None);
+                live()
+                    .device
+                    .gpu
+                    .device()
+                    .destroy_semaphore(semaphore, None);
             }
         }
     }
@@ -197,8 +220,10 @@ impl Window {
     /// The next images get a new surface.
     fn drop_surface(&mut self) {
         self.drop_chain();
-        // SAFETY: nothing is left of it.
-        unsafe { self.surfaces.destroy_surface(self.surface, None) };
+        if !self.is_stuck {
+            // SAFETY: nothing is left of it.
+            unsafe { self.surfaces.destroy_surface(self.surface, None) };
+        }
         self.surface = vk::SurfaceKHR::null();
     }
 
@@ -234,6 +259,10 @@ impl Window {
     /// Makes images for the window as it is now. There are none while it has no size.
     fn make_chain(&mut self, waits_for_screen: bool) -> Result<()> {
         self.drop_chain();
+        if self.is_stuck {
+            return Err("the window's old images are still there".into());
+        }
+        live().check()?;
         if self.surface == vk::SurfaceKHR::null() {
             // SAFETY: DXGI gave the factory for the window of this swap chain.
             self.surface = unsafe { new_surface(&self.factory) }?;
@@ -281,6 +310,10 @@ impl Window {
             let formats = self
                 .surfaces
                 .get_physical_device_surface_formats(physical, surface)?;
+            let is_srgb = matches!(
+                self.description.Format,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            );
             let wanted = match self.description.Format {
                 DXGI_FORMAT_R10G10B10A2_UNORM => [
                     vk::Format::A2B10G10R10_UNORM_PACK32,
@@ -300,8 +333,18 @@ impl Window {
                             && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
                     })
                 })
-                .or(formats.first())
-                .ok_or("the window has no format")?;
+                .or_else(|| {
+                    // `COLOR_ATTACHMENT_BLEND` is never supported on integer formats in Vulkan, so requiring both guarantees
+                    // a non-integer blit destination.
+                    let features = vk::FormatFeatureFlags2::BLIT_DST
+                        | vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND;
+                    formats.iter().find(|format| {
+                        format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                            && is_srgb_format(format.format) == is_srgb
+                            && gpu.supports(format.format, features)
+                    })
+                })
+                .ok_or("the window has no compatible format")?;
             let modes = self
                 .surfaces
                 .get_physical_device_surface_present_modes(physical, surface)?;
@@ -318,9 +361,11 @@ impl Window {
             } else {
                 limits.max_image_count
             };
+            // With the least that works, every frame can have to wait until the screen is done with an image.
+            let images = limits.min_image_count.saturating_add(1).max(3).min(most);
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(surface)
-                .min_image_count(IMAGES.max(limits.min_image_count).min(most))
+                .min_image_count(images)
                 .image_format(format.format)
                 .image_color_space(format.color_space)
                 .image_extent(extent)
@@ -407,12 +452,23 @@ impl Window {
         let Some((Body::Image(texture), _)) = texture else {
             return Err("the back buffer is not ours".into());
         };
-        // A frame that nobody can see is still drawn, because later ones use what it leaves behind.
-        let next = self.acquire(waits_for_screen).unwrap_or_else(|error| {
-            log::once(format_args!("a frame is not shown: {error}"));
-            None
-        });
+        // The GPU works on the frame while this waits for an image. A frame that nobody can see is still drawn, because later
+        // ones use what it leaves behind.
+        // SAFETY: this adds no commands.
+        unsafe { live().state().submit(|_| Ok(()), &[], &[]) }?;
+        let start = Instant::now();
+        let next = match self.acquire(waits_for_screen) {
+            Ok(next) => next,
+            Err(error) if live().is_loss(&*error) || live().problem().is_some() => {
+                return Err(error);
+            }
+            Err(error) => {
+                log::once(format_args!("a frame is not shown: {error}"));
+                None
+            }
+        };
         let mut state = live().state();
+        state.submitter.times.add(Part::Image, start);
         let gpu = live().device.gpu;
         let Some(((index, acquired, fits), chain)) = next.zip(self.chain.as_ref()) else {
             return state.end_frame();
@@ -465,8 +521,7 @@ impl Window {
                 self.drop_chain();
             }
         }
-        state.next_frame();
-        Ok(())
+        state.next_frame()
     }
 }
 
@@ -558,6 +613,9 @@ unsafe fn blit(
 impl Drop for Window {
     fn drop(&mut self) {
         self.drop_surface();
+        if self.is_stuck {
+            return;
+        }
         let gpu = live().device.gpu;
         for semaphore in self.acquired.drain(..) {
             // SAFETY: nothing uses it any more, because dropping the images waited for the GPU.
@@ -620,7 +678,7 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
                 window.back_buffer = back_buffer;
                 window.description = description;
                 window.drop_chain();
-                S_OK
+                live().problem().unwrap_or(S_OK)
             }
             Err(error) => {
                 log::write(format_args!("no back buffer: {error}"));
@@ -662,9 +720,7 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
         }
         if let Err(error) = self.window().present(interval != 0) {
             log::once(format_args!("a frame is not shown: {error}"));
-            if error.downcast_ref() == Some(&vk::Result::ERROR_DEVICE_LOST) {
-                live().lose(&*error);
-            }
+            live().is_loss(&*error);
         }
         live().problem().unwrap_or(S_OK)
     }

@@ -27,9 +27,10 @@ use ffxivk_cmd_ir::{
     queue::{Command, Queue},
 };
 use ffxivk_gpu::gpu::{Choice, Gpu};
-use ffxivk_shaders::dxbc_spirv::DxbcSpirv;
+use ffxivk_shaders::{Compiler, cache::DiskCache, dxbc_spirv::DxbcSpirv};
 use std::{
     ffi::c_void,
+    path::PathBuf,
     ptr,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -62,7 +63,7 @@ pub static POINTERS: Pointers = {
 pub struct Live {
     pub device: &'static Device,
     state: Mutex<State>,
-    /// The engine's immediate context, as we follow it. Only the engine's queue uses it.
+    /// The engine's immediate context, as we follow it. Only the engine's queue uses it, and takes it before the state.
     context: Mutex<Context>,
     /// What D3D11 has without a blend state.
     pub default_blend: BlendState,
@@ -82,6 +83,18 @@ pub fn live() -> &'static Live {
 /// The name of the shader compiler, which is next to the game's program.
 const COMPILER: &str = "ffxivk_dxbc.dll";
 
+/// Where the translated SPIR-V cache lives. `FFXIVK_CACHE=off` (or `0`/empty) disables it.
+fn cache_path() -> Option<PathBuf> {
+    if let Some(wanted) = std::env::var_os("FFXIVK_CACHE") {
+        if wanted.is_empty() || wanted == "0" || wanted == "off" {
+            return None;
+        }
+        return Some(PathBuf::from(wanted));
+    }
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("ffxivk").join("shaders.cache"))
+}
+
 /// Starts the renderer on this GPU, for a version of the engine that has shader buffers like this.
 pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
     if LIVE.get().is_some() {
@@ -89,13 +102,38 @@ pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
     }
     let compiler = DxbcSpirv::load(COMPILER.as_ref())
         .map_err(|error| format!("the shader compiler {COMPILER}: {error}"))?;
+    let fingerprint = compiler.fingerprint();
+    let compiler: Box<dyn Compiler + Send> = match (fingerprint, cache_path()) {
+        (Some(fingerprint), Some(path)) => match DiskCache::open(compiler, fingerprint, &path) {
+            Ok(cache) => {
+                log::write(format_args!(
+                    "shader cache: {} shaders in {}",
+                    cache.cached_count(),
+                    path.display()
+                ));
+                Box::new(cache)
+            }
+            Err((compiler, error)) => {
+                log::write(format_args!(
+                    "no shader cache at {}: {error}",
+                    path.display()
+                ));
+                Box::new(compiler)
+            }
+        },
+        (None, Some(_)) => {
+            log::write("no shader cache: could not read the loaded shader compiler");
+            Box::new(compiler)
+        }
+        (_, None) => Box::new(compiler),
+    };
     let gpu: &'static Gpu = Box::leak(Box::new(Gpu::new(choice, true)?));
     log::write(format_args!("drawing on {}", gpu.name));
     let options = Options {
         linking: Linking::FastFirst,
         ..Options::default()
     };
-    let device = Device::new(gpu, Box::new(compiler), options)?;
+    let device = Device::new(gpu, compiler, options)?;
     let default_blend = device.blend_state(&own::BLEND);
     let state = State {
         // SAFETY: `LIVE` is set only once, so this is the only one.
@@ -134,10 +172,24 @@ impl Live {
             .then_some(DXGI_ERROR_DEVICE_REMOVED)
     }
 
+    /// Fails if the GPU is gone. Then nothing takes back the room that a frame needs, so nothing may be added to it.
+    pub fn check(&self) -> windows::core::Result<()> {
+        self.problem().map_or(Ok(()), |problem| Err(problem.into()))
+    }
+
     pub fn lose(&self, error: &dyn std::error::Error) {
         if !self.is_lost.swap(true, Ordering::Relaxed) {
             log::write(format_args!("the GPU is lost: {error}"));
         }
+    }
+
+    /// Whether this error says that the GPU is gone. Everybody hears of it from then on.
+    pub fn is_loss(&self, error: &(dyn std::error::Error + 'static)) -> bool {
+        let is_loss = error.downcast_ref() == Some(&vk::Result::ERROR_DEVICE_LOST);
+        if is_loss {
+            self.lose(error);
+        }
+        is_loss
     }
 }
 
@@ -167,15 +219,37 @@ pub struct State {
 }
 
 impl State {
-    /// Goes on with the frame. What fails is left out.
+    /// Goes on with the frame. What fails is left out. Returns whether nothing did.
     pub fn on(
         &mut self,
         what: &str,
         work: impl FnOnce(&mut Building<'_, LiveMemory, Pointers>) -> Result<()>,
-    ) {
-        if let Err(error) = self.attempt(what, work) {
+    ) -> bool {
+        let done = self.attempt(what, work);
+        if let Err(error) = &done {
             log::once(format_args!("{what} is left out: {error}"));
         }
+        done.is_ok()
+    }
+
+    /// Goes on with the frame without drawing what waited, for work proven disjoint from [`Self::tones`].
+    pub fn on_disjoint(
+        &mut self,
+        what: &str,
+        work: impl FnOnce(&mut Building<'_, LiveMemory, Pointers>) -> Result<()>,
+    ) -> bool {
+        let done = (|| -> Result<()> {
+            live().check()?;
+            let done = work(&mut self.builder.with(&mut self.turn, &MEMORY, &POINTERS));
+            self.share();
+            done?;
+            live().check()?;
+            Ok(())
+        })();
+        if let Err(error) = &done {
+            log::once(format_args!("{what} is left out: {error}"));
+        }
+        done.is_ok()
     }
 
     /// Goes on with the frame, for a caller that has to know what fails.
@@ -184,9 +258,12 @@ impl State {
         what: &str,
         work: impl FnOnce(&mut Building<'_, LiveMemory, Pointers>) -> Result<()>,
     ) -> Result<()> {
+        live().check()?;
         let done = work(&mut self.building(what));
         self.share();
-        done
+        done?;
+        live().check()?;
+        Ok(())
     }
 
     /// Draws what waited, because `what` comes now.
@@ -241,7 +318,9 @@ impl State {
         textures: [&Arc<Texture>; 4],
         record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
     ) -> Result<()> {
+        live().check()?;
         let mut building = self.building("somebody else");
+        live().check()?;
         building.hand_over(textures.map(|texture| &**texture))?;
         let frame = self.builder.take();
         // SAFETY: as in `share`, and the caller guarantees the rest.
@@ -263,7 +342,9 @@ impl State {
         waits: &[vk::SemaphoreSubmitInfo<'_>],
         signals: &[vk::SemaphoreSubmitInfo<'_>],
     ) -> Result<()> {
+        live().check()?;
         self.finish_tones("the end of the frame");
+        live().check()?;
         self.has_ended_query = false;
         let frame = self.builder.take();
         let number = frame.and_then(|frame| {
@@ -287,11 +368,9 @@ impl State {
     /// Waits until the GPU is done with this number, or finds out whether it is. Fails if the GPU is lost: then nobody knows
     /// what it still does, and it can be that a number never comes.
     pub fn wait(&mut self, number: u64, wait: Wait) -> windows::core::Result<bool> {
+        live().check()?;
         if number == 0 {
             return Ok(true);
-        }
-        if let Some(problem) = live().problem() {
-            return Err(problem.into());
         }
         if number == live().device.current() {
             // SAFETY: this adds no commands.
@@ -312,13 +391,12 @@ impl State {
     pub fn end_frame(&mut self) -> Result<()> {
         // SAFETY: this adds no commands.
         unsafe { self.submit(|_| Ok(()), &[], &[]) }?;
-        self.next_frame();
-        Ok(())
+        self.next_frame()
     }
 
     /// Starts the next frame, once the GPU is done with the one whose room it gets. If the GPU is lost, everything stays as it
     /// is.
-    pub fn next_frame(&mut self) {
+    pub fn next_frame(&mut self) -> Result<()> {
         self.submitter.times.frame();
         self.has_queue = false;
         let count = self.frames.len();
@@ -326,40 +404,63 @@ impl State {
         // For the longest one, the wait for the room is enough.
         if latency < count {
             let shown = self.frames[(self.frame + count - latency) % count];
-            if self.wait(shown, Wait::Forever).is_err() {
-                return;
-            }
+            self.wait(shown, Wait::Forever)?;
         }
         let next = (self.frame + 1) % count;
-        if self.wait(self.frames[next], Wait::Forever).is_err() {
-            return;
-        }
+        self.wait(self.frames[next], Wait::Forever)?;
         self.frame = next;
         // SAFETY: the GPU is done with it.
         unsafe { self.builder.next_frame() };
+        Ok(())
     }
 
     /// Draws with what is bound on the immediate context.
     pub fn draw(&mut self, draw: Draw, first_instance: u32) {
+        if live().problem().is_some() {
+            return;
+        }
         self.finish_tones("a draw outside of the queue");
+        if live().problem().is_some() {
+            return;
+        }
         let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
         draw_bound(building, &self.immediate, draw, first_instance);
     }
 
     /// Draws with what was bound on another context.
     pub fn draw_with(&mut self, bound: &Immediate, draw: Draw, first_instance: u32) {
-        let building = self.building("a draw outside of the queue");
+        if live().problem().is_some() {
+            return;
+        }
+        self.finish_tones("a draw outside of the queue");
+        if live().problem().is_some() {
+            return;
+        }
+        let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
         draw_bound(building, bound, draw, first_instance);
     }
 
     pub fn dispatch(&mut self, groups: Groups) {
+        if live().problem().is_some() {
+            return;
+        }
         self.finish_tones("a dispatch outside of the queue");
+        if live().problem().is_some() {
+            return;
+        }
         let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
         dispatch_bound(building, &self.immediate, groups);
     }
 
     pub fn dispatch_with(&mut self, bound: &Immediate, groups: Groups) {
-        let building = self.building("a dispatch outside of the queue");
+        if live().problem().is_some() {
+            return;
+        }
+        self.finish_tones("a dispatch outside of the queue");
+        if live().problem().is_some() {
+            return;
+        }
+        let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
         dispatch_bound(building, bound, groups);
     }
 
@@ -394,6 +495,7 @@ impl State {
         if frame == 0 {
             return Err(DXGI_ERROR_INVALID_CALL.into());
         }
+        live().check()?;
         if frame == live().device.current() && !flushes || !self.wait(frame, Wait::Never)? {
             return Err(S_FALSE.into());
         }
@@ -404,10 +506,14 @@ impl State {
             .query
             .as_ref()
             .map_or(Ok(0), |query| query.result(&mut self.turn));
-        let value = value.unwrap_or_else(|error| {
-            log::once(format_args!("a query has no result: {error}"));
-            0
-        });
+        let value = match value {
+            Ok(value) => value,
+            Err(error) if live().is_loss(&*error) => return Err(DXGI_ERROR_DEVICE_REMOVED.into()),
+            Err(error) => {
+                log::once(format_args!("a query has no result: {error}"));
+                0
+            }
+        };
         let bytes: &[u8] = match query.description.Query {
             D3D11_QUERY_EVENT => &1_u32.to_le_bytes(),
             D3D11_QUERY_OCCLUSION_PREDICATE => &u32::from(value != 0).to_le_bytes(),
@@ -527,6 +633,11 @@ impl Renderer for Queued {
     }
 
     fn dispatch(&mut self, bound: &Bound, groups: Groups) -> Result<()> {
+        let state = self.state.get_or_insert_with(|| live().state());
+        if !state.tones.is_empty() && state.tones.is_disjoint_dispatch(bound, groups) {
+            state.on_disjoint("a dispatch", |building| building.dispatch(bound, groups));
+            return Ok(());
+        }
         self.on("a dispatch", |building| building.dispatch(bound, groups))
     }
 
@@ -546,6 +657,10 @@ impl Renderer for Queued {
     }
 
     fn copy_part(&mut self, copy: CopyPart) -> Result<()> {
+        let state = self.state.get_or_insert_with(|| live().state());
+        if state.tones.keep_copy(copy) {
+            return Ok(());
+        }
         self.on("a copy", |building| building.copy_part(copy))
     }
 
@@ -592,12 +707,15 @@ pub unsafe extern "system" fn execute_commands(
         entries: Address(entries.addr() as u64),
         entry_count: count,
     };
+    let mut follower = live.context.lock().unwrap_or_else(PoisonError::into_inner);
     let mut state = live.state();
     // Nobody shows frames while the window is minimized, but the engine goes on drawing them.
     if state.has_queue
         && let Err(error) = state.end_frame()
     {
         log::once(format_args!("a frame does not end: {error}"));
+        // Only a lost GPU does this, and the room of this frame can still be in use.
+        return;
     }
     state.has_queue = true;
     let mut queued = Queued {
@@ -605,17 +723,13 @@ pub unsafe extern "system" fn execute_commands(
         context,
         counter,
     };
-    let ran = live
-        .context
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .run(
-            &MEMORY,
-            &queue,
-            Address(context.addr() as u64),
-            frame as usize,
-            &mut queued,
-        );
+    let ran = follower.run(
+        &MEMORY,
+        &queue,
+        Address(context.addr() as u64),
+        frame as usize,
+        &mut queued,
+    );
     if let Err(error) = ran {
         log::once(format_args!("the rest of the queue is left out: {error}"));
     }

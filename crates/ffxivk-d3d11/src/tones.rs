@@ -7,16 +7,18 @@
 
 use crate::{
     device,
-    live::{MEMORY, POINTERS, State},
+    live::{MEMORY, POINTERS, State, live},
     objects::address,
 };
+use ash::vk;
 use ffxivk_backend::{Result, builder::Objects as _, resource::Texture};
 use ffxivk_cmd_ir::{
     Address, Memory as _,
-    context::{Bound, Constants, Data, Draw, Renderer as _},
-    description,
+    context::{Bound, Constants, CopyPart, Data, Draw, Groups, Renderer as _},
+    description, input,
     state::Stage,
 };
+use ffxivk_gpu::pipeline::Register;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -32,26 +34,32 @@ struct Known {
     checksum: [u8; 4],
     /// How many slots for constants it uses, from the first one on.
     constants: usize,
+    /// How many texture resource slots it uses, from the first one on.
+    views: usize,
 }
 
 /// `VSSampling1`, which covers the viewport.
 const COVER: Known = Known {
     checksum: [0xDA, 0x13, 0x72, 0xAA],
     constants: 1,
+    views: 0,
 };
 const TONE_MAPPING: Known = Known {
     checksum: [0x47, 0x3C, 0x73, 0x0F],
     constants: 2,
+    views: 2,
 };
 /// `Saturate` and `ColorFilter_DarkBlend`. Like tone mapping, they make each pixel from the one at the same place.
 const FILTERS: [Known; 2] = [
     Known {
         checksum: [0x4B, 0x92, 0x29, 0x76],
         constants: 0,
+        views: 1,
     },
     Known {
         checksum: [0x4B, 0x1D, 0x97, 0xEC],
         constants: 4,
+        views: 2,
     },
 ];
 
@@ -78,10 +86,39 @@ impl Drop for Wanted {
     }
 }
 
-/// The draws from tone mapping on that nobody has drawn yet.
+/// The draws from tone mapping on that nobody has drawn yet, plus an optional trailing copy to the upscaler's input.
 #[derive(Default)]
 pub struct Tones {
     draws: Vec<Kept>,
+    copy: Option<KeptCopy>,
+}
+
+struct KeptCopy {
+    copy: CopyPart,
+    to: Arc<Texture>,
+}
+
+impl KeptCopy {
+    fn covers(&self, from_size: [u32; 2], size: [u32; 2]) -> bool {
+        let Some(target) = self.to.flat_size() else {
+            return false;
+        };
+        let fits_target = (0..2).all(|axis| target[axis] >= size[axis]);
+        let fits_region = match self.copy.region {
+            None => from_size[0] <= target[0] && from_size[1] <= target[1],
+            Some([left, top, right, bottom]) => {
+                left == 0
+                    && top == 0
+                    && u32::try_from(right).is_ok_and(|right| {
+                        right >= size[0] && right <= from_size[0] && right <= target[0]
+                    })
+                    && u32::try_from(bottom).is_ok_and(|bottom| {
+                        bottom >= size[1] && bottom <= from_size[1] && bottom <= target[1]
+                    })
+            }
+        };
+        fits_target && fits_region
+    }
 }
 
 struct Kept {
@@ -91,27 +128,27 @@ struct Kept {
     /// The texture that it reads, and the one that it draws to.
     from: Arc<Texture>,
     to: Arc<Texture>,
+    /// Any additional textures read by this draw (e.g. tone-map / color-filter LUTs).
+    extra: Vec<Arc<Texture>>,
     /// What `bound` has in its constants. The game can change its own before this is drawn.
     _constants: Vec<Box<[u8]>>,
 }
 
 impl Kept {
     /// `None` if this is not one of the draws that can wait.
-    fn new(bound: &Bound, draw: Draw, last: Option<&Self>) -> Option<Self> {
-        /// Enough to cover a viewport.
-        const MOST_VERTICES: u32 = 6;
+    fn new(bound: &Bound, draw: Draw, draws: &[Self]) -> Option<Self> {
+        let last = draws.last();
+        /// The engine covers a viewport with one square.
+        const VERTICES: u32 = 4;
         /// `D3D_PRIMITIVE_TOPOLOGY`
-        const TRIANGLES: u32 = 4;
         const STRIP: u32 = 5;
         // First what is quick to find out, because this looks at every draw.
-        if bound.target_count != 1 || draw.instances != 1 || draw.count > MOST_VERTICES {
+        if (bound.target_count, bound.topology) != (1, STRIP)
+            || draw.indexed
+            || (draw.count, draw.instances, draw.first, draw.base_vertex) != (VERTICES, 1, 0, 0)
+        {
             return None;
         }
-        let is_whole = match bound.topology {
-            TRIANGLES => draw.count.is_multiple_of(3),
-            STRIP => draw.count >= 3,
-            _ => false,
-        };
         let shader = |stage: Stage| bound.stages[stage as usize].shader;
         let is = |stage, known: &Known| {
             let shader = POINTERS.shader(shader(stage));
@@ -124,16 +161,64 @@ impl Kept {
         let has_others = [Stage::Geometry, Stage::Hull, Stage::Domain]
             .iter()
             .any(|stage| shader(*stage).0 != 0);
-        if !is_whole || !is(Stage::Vertex, &COVER) || has_others || !is_plain(bound) {
+        if !is(Stage::Vertex, &COVER) || has_others || !is_plain(bound) {
             return None;
         }
-        let from = POINTERS.view(bound.stages[Stage::Pixel as usize].views[0])?;
-        let from = from.texture()?;
-        let to = POINTERS.target(bound.targets[0])?.texture();
+        let Data::Buffer(vertices) = bound.streams[0].data else {
+            return None;
+        };
+        if (bound.streams[0].stride, bound.streams[0].offset) != (16, 0) {
+            return None;
+        }
+        let winding = POINTERS.buffer(vertices)?.unit_quad();
+        if winding == 0 || !is_drawn(bound, winding) || !has_quad_layout(bound) {
+            return None;
+        }
+        let pixel_views = &bound.stages[Stage::Pixel as usize].views;
+        let from_view = POINTERS.view(pixel_views[0])?;
+        let from = from_view.texture()?;
+        let mut extra = Vec::new();
+        for &view in &pixel_views[1..pixel.views] {
+            if !view.is_null() {
+                let texture = POINTERS.view(view)?.texture()?;
+                extra.push(texture.clone());
+            }
+        }
+        let target = POINTERS.target(bound.targets[0])?;
+        let to = target.texture();
+        // `draw_again` replays into `Picture` (`R16G16B16A16_SFLOAT`), so targets and intermediate views must match to avoid
+        // skipping UNORM clamping or sRGB conversion.
+        if to.format() != vk::Format::R16G16B16A16_SFLOAT
+            || target.format() != vk::Format::R16G16B16A16_SFLOAT
+            || (last.is_some() && from_view.format() != Some(vk::Format::R16G16B16A16_SFLOAT))
+        {
+            return None;
+        }
         if last.is_some_and(|last| !Arc::ptr_eq(&last.to, from)) {
             return None;
         }
+        let to_size = to.flat_size()?;
+        if !bound.depth.is_null() {
+            let depth = POINTERS.target(bound.depth)?;
+            let extent = depth.extent();
+            if extent[0] < to_size[0] || extent[1] < to_size[1] {
+                return None;
+            }
+        }
+        // `tones.draw` runs before `draw_again`, so neither draw's `to` may alias any `extra` (LUT) texture in either direction.
+        if extra.iter().any(|extra| Arc::ptr_eq(extra, to))
+            || draws
+                .iter()
+                .any(|kept| kept.extra.iter().any(|extra| Arc::ptr_eq(extra, to)))
+            || draws
+                .iter()
+                .any(|kept| extra.iter().any(|extra| Arc::ptr_eq(extra, &kept.to)))
+        {
+            return None;
+        }
         let mut bound = bound.clone();
+        // Depth/stencil tests are off (`is_plain`), and any bound DSV was verified not to clip `to`.
+        bound.depth = Address(0);
         let mut copies = Vec::new();
         for (stage, known) in [(Stage::Vertex, &COVER), (Stage::Pixel, pixel)] {
             let (used, rest) = bound.stages[stage as usize]
@@ -154,16 +239,22 @@ impl Kept {
                 }
             }
         }
-        let cover = match bound.stages[Stage::Vertex as usize].constants[0] {
+        let cover: Cover = match bound.stages[Stage::Vertex as usize].constants[0] {
             Constants {
                 data: Data::Memory(from),
                 size,
             } if size as usize >= size_of::<Cover>() => MEMORY.value(from)?,
             _ => return None,
         };
+        // `VSSampling1` outputs `cb0[2].x` as clip depth; clipped quads would leave the target untouched.
+        if description::rasterizer(bound.rasterizer)[6] != 0 && !(0.0..=1.0).contains(&cover[2][0])
+        {
+            return None;
+        }
         Some(Self {
             from: from.clone(),
             to: to.clone(),
+            extra,
             bound,
             draw,
             cover,
@@ -186,12 +277,14 @@ impl Kept {
         });
         let first = [0, 1].map(|axis| start[axis] + position[axis + 2] * length[axis]);
         let covered = [0, 1].map(|axis| position[axis] * length[axis] - size[axis] as f32);
-        let Some(whole) = self.from.flat_size() else {
+        let (Some(whole), Some(target)) = (self.from.flat_size(), self.to.flat_size()) else {
             return false;
         };
+        let has_all = (0..2).all(|axis| whole[axis] >= size[axis] && target[axis] >= size[axis]);
         let scale = [0, 1].map(|axis| texture[axis] * whole[axis] as f32 - size[axis] as f32);
         let offset = [0, 1].map(|axis| texture[axis + 2] * whole[axis] as f32);
         is_whole
+            && has_all
             && first
                 .iter()
                 .chain(&covered)
@@ -223,16 +316,187 @@ fn is_plain(bound: &Bound) -> bool {
         && bound.streams.iter().all(|stream| stream.data != Data::Own)
 }
 
+/// Whether the unit quad with this screen-space winding (`-1` CCW, `1` CW) survives the rasterizer's culling.
+fn is_drawn(bound: &Bound, winding: i8) -> bool {
+    const CULL: usize = 1;
+    const FRONT_CCW: usize = 2;
+    const CULL_NONE: u32 = 1;
+    const CULL_FRONT: u32 = 2;
+    const CULL_BACK: u32 = 3;
+    let rasterizer = description::rasterizer(bound.rasterizer);
+    let is_front = (rasterizer[FRONT_CCW] != 0) == (winding < 0);
+    match rasterizer[CULL] {
+        CULL_NONE => true,
+        CULL_BACK => is_front,
+        CULL_FRONT => !is_front,
+        _ => false,
+    }
+}
+
+/// Whether `VSSampling1`'s `POSITION0` input reads `[f32; 4]` from stream 0 at offset 0, per vertex.
+fn has_quad_layout(bound: &Bound) -> bool {
+    /// `DXGI_FORMAT_R32G32B32A32_FLOAT`
+    const FLOAT4: u32 = 2;
+    let Ok(elements) = input::elements(
+        &MEMORY,
+        bound.declaration,
+        bound.vertex_shader,
+        bound.per_instance,
+    ) else {
+        return false;
+    };
+    elements
+        .iter()
+        .find(|element| {
+            element.semantic.0.eq_ignore_ascii_case("POSITION") && element.semantic.1 == 0
+        })
+        .is_some_and(|element| {
+            element.format == FLOAT4
+                && element.stream == 0
+                && element.offset == 0
+                && !element.per_instance
+        })
+}
+
 impl Tones {
     /// Takes a draw if it can wait.
     pub fn keep(&mut self, bound: &Bound, draw: Draw) -> bool {
-        if WANTED.load(Ordering::Relaxed) == 0 {
+        if WANTED.load(Ordering::Relaxed) == 0 || self.copy.is_some() {
             return false;
         }
-        let kept = Kept::new(bound, draw, self.draws.last());
+        let kept = Kept::new(bound, draw, &self.draws);
         let is_kept = kept.is_some();
         self.draws.extend(kept);
         is_kept
+    }
+
+    /// Keeps a trailing copy of the last tone-mapped texture (the engine copies between its two color buffers before DLSS).
+    pub fn keep_copy(&mut self, copy: CopyPart) -> bool {
+        if self.copy.is_some()
+            || copy.source_part != 0
+            || copy.destination_part != 0
+            || copy.at != [0, 0]
+        {
+            return false;
+        }
+        let Some(last) = self.draws.last() else {
+            return false;
+        };
+        let (Some(from), Some(to)) = (
+            POINTERS.texture(copy.source),
+            POINTERS.texture(copy.destination),
+        ) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&last.to, from)
+            || Arc::ptr_eq(from, to)
+            || from.format() != to.format()
+            || self
+                .draws
+                .iter()
+                .any(|kept| kept.extra.iter().any(|extra| Arc::ptr_eq(extra, to)))
+        {
+            return false;
+        }
+        self.copy = Some(KeptCopy {
+            copy,
+            to: to.clone(),
+        });
+        true
+    }
+
+    /// Whether a compute dispatch touches none of the textures or buffers used by these kept commands, so it can run ahead
+    /// of them without changing any result.
+    pub fn is_disjoint_dispatch(&self, bound: &Bound, groups: Groups) -> bool {
+        let touches_texture = |texture: &Arc<Texture>| {
+            self.draws.iter().any(|kept| {
+                Arc::ptr_eq(&kept.from, texture)
+                    || Arc::ptr_eq(&kept.to, texture)
+                    || kept.extra.iter().any(|extra| Arc::ptr_eq(extra, texture))
+            }) || self
+                .copy
+                .as_ref()
+                .is_some_and(|copy| Arc::ptr_eq(&copy.to, texture))
+        };
+        let touches_buffer = |buffer: &Arc<ffxivk_backend::resource::Buffer>| {
+            self.draws.iter().any(|kept| {
+                kept.bound.streams.iter().any(|stream| {
+                    matches!(stream.data, Data::Buffer(addr)
+                        if POINTERS.buffer(addr).is_some_and(|b| Arc::ptr_eq(b, buffer)))
+                }) || POINTERS
+                    .buffer(kept.bound.index_buffer)
+                    .is_some_and(|b| Arc::ptr_eq(b, buffer))
+            })
+        };
+        if let Groups::Indirect { arguments, .. } = groups {
+            let Some(buffer) = POINTERS.buffer(arguments) else {
+                return false;
+            };
+            if touches_buffer(buffer) {
+                return false;
+            }
+        }
+        let bindings = &bound.stages[Stage::Compute as usize];
+        let Some(shader) = POINTERS.shader(bindings.shader) else {
+            return false;
+        };
+        if shader.stage != Stage::Compute {
+            return false;
+        }
+        let Ok(slots) = shader.slots(live().device) else {
+            return false;
+        };
+        for slot in slots {
+            match slot.register {
+                Register::Constants(number) => {
+                    let Some(constants) = bindings.constants.get(number as usize) else {
+                        return false;
+                    };
+                    if let Data::Buffer(addr) = constants.data {
+                        let Some(buffer) = POINTERS.buffer(addr) else {
+                            return false;
+                        };
+                        if touches_buffer(buffer) {
+                            return false;
+                        }
+                    }
+                }
+                Register::Resource(number) => {
+                    let Some(&addr) = bindings.views.get(number as usize) else {
+                        return false;
+                    };
+                    if addr.is_null() {
+                        continue;
+                    }
+                    let Some(view) = POINTERS.view(addr) else {
+                        return false;
+                    };
+                    if view.texture().is_some_and(touches_texture)
+                        || view.buffer().is_some_and(touches_buffer)
+                    {
+                        return false;
+                    }
+                }
+                Register::Unordered(number) => {
+                    let Some(&addr) = bound.unordered.get(number as usize) else {
+                        return false;
+                    };
+                    if addr.is_null() {
+                        continue;
+                    }
+                    let Some(view) = POINTERS.view(addr) else {
+                        return false;
+                    };
+                    if view.texture().is_some_and(touches_texture)
+                        || view.buffer().is_some_and(touches_buffer)
+                    {
+                        return false;
+                    }
+                }
+                Register::Sampler(_) => {}
+            }
+        }
+        true
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -254,8 +518,22 @@ impl Tones {
     /// With the reason.
     pub fn check(&self, to: &Arc<Texture>, size: [u32; 2]) -> Result<()> {
         let last = self.draws.last().ok_or("nothing maps tones before it")?;
-        if !Arc::ptr_eq(&last.to, to) {
+        let final_to = self.copy.as_ref().map_or(&last.to, |copy| &copy.to);
+        if !Arc::ptr_eq(final_to, to) {
             return Err("tone mapping makes another texture".into());
+        }
+        if let Some(copy) = &self.copy
+            && !last
+                .to
+                .flat_size()
+                .is_some_and(|from_size| copy.covers(from_size, size))
+        {
+            return Err(format!(
+                "{size:?} is not what the copy after tone mapping covers: {:?} to {:?}",
+                copy.copy.region,
+                copy.to.flat_size()
+            )
+            .into());
         }
         match self.draws.iter().find(|kept| !kept.covers(size)) {
             None => Ok(()),
@@ -275,19 +553,31 @@ impl Tones {
         Some(first.bound.stages[Stage::Pixel as usize].views[0])
     }
 
-    /// Draws them as the game wants it.
-    pub fn draw(&self, state: &mut State) {
+    /// Draws them as the game wants it. Returns whether nothing is left out.
+    pub fn draw(&self, state: &mut State) -> bool {
+        let mut is_whole = true;
         for kept in &self.draws {
-            state.on("tone mapping", |building| {
-                building.draw(&kept.bound, kept.draw)
+            is_whole &= state.on("tone mapping", |building| {
+                building.draw_checked(&kept.bound, kept.draw)
             });
         }
         // The constants go with these draws, and something else can get their place.
         state.builder.forget();
+        if let Some(kept) = &self.copy {
+            is_whole &= state.on("tone mapping", |building| building.copy_part(kept.copy));
+        }
+        is_whole
     }
 
     /// Draws them from the first of these textures to the second one, back, and so on, all of them. Returns the last one.
     pub fn draw_again<'a>(&self, state: &mut State, pair: [&'a Picture; 2]) -> Result<&'a Picture> {
+        let last = self.draw_over(state, pair);
+        // As above, and also after a failure.
+        state.builder.forget();
+        last
+    }
+
+    fn draw_over<'a>(&self, state: &mut State, pair: [&'a Picture; 2]) -> Result<&'a Picture> {
         let [mut from, mut to] = pair;
         for kept in &self.draws {
             let mut bound = kept.bound.clone();
@@ -309,11 +599,11 @@ impl Tones {
             let [.., nearest, farthest] = bound.viewports[0];
             let [width, height] = to.size.map(|length| length as f32);
             bound.viewports[0] = [0.0, 0.0, width, height, nearest, farthest];
-            state.attempt("tone mapping", |building| building.draw(&bound, kept.draw))?;
+            state.attempt("tone mapping", |building| {
+                building.draw_checked(&bound, kept.draw)
+            })?;
             (from, to) = (to, from);
         }
-        // As above.
-        state.builder.forget();
         Ok(from)
     }
 }

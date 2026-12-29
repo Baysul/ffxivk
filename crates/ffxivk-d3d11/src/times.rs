@@ -1,8 +1,8 @@
-//! Where the time goes. With `FFXIVK_TIMES=1`, the log gets a line about the render thread every few seconds. With
-//! `FFXIVK_TIMES=gpu`, it also gets the steps that the GPU spends the most time on.
+//! Where the time goes. The log gets a line about the render thread every few seconds, unless `FFXIVK_TIMES=0` is set. With
+//! `FFXIVK_TIMES=gpu`, it gets one every second, and the steps that the GPU spends the most time on.
 
 use crate::log;
-use ffxivk_backend::Device;
+use ffxivk_backend::{Device, pipelines::take_waits};
 use std::time::{Duration, Instant};
 
 /// What the render thread does.
@@ -14,60 +14,103 @@ pub enum Part {
     Record,
     /// Gives them to the driver.
     Submit,
-    /// Waits for the GPU, or for an image of the window.
+    /// Waits for the GPU.
     Wait,
+    /// Waits for an image of the window.
+    Image,
 }
 
-const NAMES: [&str; 4] = ["build", "record", "submit", "wait"];
+const NAMES: [&str; 5] = ["build", "record", "submit", "wait", "image"];
 const EVERY: Duration = Duration::from_secs(5);
+/// A scene can change a lot in five seconds.
+const EVERY_WITH_STEPS: Duration = Duration::from_secs(1);
 /// How many kinds of steps the log gets.
 const MOST_STEPS: usize = 60;
 
 pub struct Times {
     device: &'static Device,
     is_on: bool,
+    every: Duration,
     since: Instant,
-    frames: u32,
-    parts: [Duration; NAMES.len()],
+    parts: Parts,
+    /// The end of the last frame, and what the one after it did so far.
+    last: Instant,
+    current: Parts,
+    /// How long each frame took.
+    frames: Vec<Duration>,
+    longest: (Duration, Parts),
 }
+
+type Parts = [Duration; NAMES.len()];
 
 impl Times {
     pub fn new(device: &'static Device) -> Self {
         let wanted = std::env::var_os("FFXIVK_TIMES");
-        if wanted.as_ref().is_some_and(|wanted| wanted == "gpu") {
+        let has_steps = wanted.as_ref().is_some_and(|wanted| wanted == "gpu");
+        if has_steps {
             device.gpu_times.turn_on();
         }
         Self {
             device,
-            is_on: wanted.is_some(),
+            is_on: wanted.is_none_or(|wanted| wanted != "0"),
+            every: if has_steps { EVERY_WITH_STEPS } else { EVERY },
             since: Instant::now(),
-            frames: 0,
-            parts: [Duration::ZERO; _],
+            parts: Parts::default(),
+            last: Instant::now(),
+            current: Parts::default(),
+            frames: Vec::new(),
+            longest: Default::default(),
         }
     }
 
     pub fn add(&mut self, part: Part, since: Instant) {
-        self.parts[part as usize] += since.elapsed();
+        self.current[part as usize] += since.elapsed();
     }
 
     /// A frame is over.
     pub fn frame(&mut self) {
-        self.frames += 1;
+        let took = self.last.elapsed();
+        self.last = Instant::now();
+        let current = std::mem::take(&mut self.current);
+        for (all, part) in self.parts.iter_mut().zip(current) {
+            *all += part;
+        }
+        self.frames.push(took);
+        if took > self.longest.0 {
+            self.longest = (took, current);
+        }
         let elapsed = self.since.elapsed();
-        if elapsed < EVERY {
+        if elapsed < self.every {
             return;
         }
         if self.is_on {
-            let frames = f64::from(self.frames);
-            let per_frame = |time: Duration| time.as_secs_f64() * 1000.0 / frames;
-            let parts = NAMES.iter().zip(self.parts);
-            let parts = parts.map(|(name, time)| format!("{name} {:.3}", per_frame(time)));
+            let milliseconds = |time: Duration| time.as_secs_f64() * 1000.0;
+            let list = |parts: Parts| {
+                let parts = NAMES.iter().zip(parts);
+                let parts = parts.map(|(name, time)| format!("{name} {:.3}", milliseconds(time)));
+                parts.collect::<Vec<_>>().join(", ")
+            };
+            let count = self.frames.len() as u32;
+            let frames = f64::from(count);
             let [buffers, textures, cpu] = self.device.memory().map(|bytes| bytes >> 20);
             log::write(format_args!(
-                "{} frames, in ms for each: {}, all {:.3}; MB of buffers {buffers}, textures {textures}, CPU {cpu}",
-                self.frames,
-                parts.collect::<Vec<_>>().join(", "),
-                per_frame(elapsed)
+                "{count} frames, in ms for each: {}, all {:.3}; MB of buffers {buffers}, textures {textures}, CPU {cpu}",
+                list(self.parts.map(|time| time / count)),
+                milliseconds(elapsed) / frames,
+            ));
+            self.frames.sort_unstable();
+            let at =
+                |share: f64| self.frames[((frames * share) as usize).min(self.frames.len() - 1)];
+            let half = at(0.5);
+            let slow = self.frames.iter().filter(|took| **took > half * 2).count();
+            let (waits, waited) = take_waits();
+            log::write(format_args!(
+                "half of them under {:.2} ms, 99 % under {:.2}, {slow} took twice as long as that half; the longest {:.2}: {}; {waits} waits for pipelines, {:.1} ms",
+                milliseconds(half),
+                milliseconds(at(0.99)),
+                milliseconds(self.longest.0),
+                list(self.longest.1),
+                milliseconds(waited),
             ));
             let steps = self.device.gpu_times.take();
             if !steps.is_empty() {
@@ -85,7 +128,8 @@ impl Times {
             }
         }
         self.since = Instant::now();
-        self.frames = 0;
-        self.parts = [Duration::ZERO; _];
+        self.frames.clear();
+        self.parts = Parts::default();
+        self.longest = Default::default();
     }
 }

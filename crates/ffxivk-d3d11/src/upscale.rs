@@ -131,7 +131,7 @@ impl Fsr {
             Ok(Early {
                 history: history(true)?,
                 pair: [Picture::new(output)?, Picture::new(output)?],
-                _wanted: Wanted::new(),
+                wanted: Wanted::new(),
             })
         };
         // The game wants to know now whether it works. So this one is there even if every frame should go the other way.
@@ -199,7 +199,7 @@ struct History {
 struct Early {
     history: History,
     pair: [Picture; 2],
-    _wanted: Wanted,
+    wanted: Wanted,
 }
 
 /// What a frame is made from.
@@ -266,17 +266,27 @@ impl Upscaling {
         if !fits {
             return Err(format!("{size:?} is drawn for {:?}", self.output).into());
         }
+        if frame.output.flat_size() != Some(self.output) {
+            return Err(format!(
+                "the output is {:?}, expected {:?}",
+                frame.output.shape, self.output
+            )
+            .into());
+        }
         let mut state = live().state();
         let tones = std::mem::take(&mut state.tones);
         if let Some(early) = self.early.take() {
-            match self.run_early(early, &mut state, &tones, frame) {
+            let mut has_original = true;
+            match self.run_early(early, &mut state, &tones, frame, &mut has_original) {
                 Ok(()) => return Ok(()),
+                Err(error) if !has_original => return Err(error),
                 Err(error) => log::once(format_args!(
                     "a frame is upscaled after tone mapping: {error}"
                 )),
             }
-        } else {
-            tones.draw(&mut state);
+            live().check()?;
+        } else if !tones.draw(&mut state) {
+            return Err("tone mapping is left out".into());
         }
         self.late
             .run(&mut state, frame, &frame.color, &frame.output)
@@ -290,19 +300,32 @@ impl Upscaling {
         state: &mut State,
         tones: &Tones,
         frame: &Frame,
+        has_original: &mut bool,
     ) -> Result<()> {
         let fits = self.check_early(state, tones, frame);
         // The game's own draws overwrite what this reads.
         let light = fits.and_then(|()| early.read(state, tones, frame.size));
-        tones.draw(state);
+        let light = if tones.draw(state) {
+            light
+        } else {
+            *has_original = false;
+            self.late.last = None;
+            Err("tone mapping is left out".into())
+        };
         if let Err(error) = light {
             early.history.last = None;
             self.early = Some(early);
             return Err(error);
         }
         if let Err(error) = early.finish(state, tones, frame) {
-            // It does not work here, so this is not tried again.
-            live().device.discard_later(early);
+            // It does not work here, so this is not tried again. The GPU can still use the textures.
+            let Early {
+                history,
+                pair,
+                wanted,
+            } = early;
+            live().device.discard_later((history, pair));
+            drop(wanted);
             return Err(error);
         }
         self.early = Some(early);
@@ -318,12 +341,14 @@ impl Upscaling {
             return Err("a query counts pixels".into());
         }
         tones.check(&frame.color, frame.size)?;
-        if frame.output.flat_size() != Some(self.output) {
-            return Err(format!("the output is {:?}", frame.output.shape).into());
-        }
         if frame.output.format() != vk::Format::R16G16B16A16_SFLOAT {
             return Err(format!("the output is {:?}", frame.output.format()).into());
         }
+        // What does not fit for the upscaler can fit again in the next frame.
+        let size = dimensions(frame.size);
+        let motion = self.late.size_of_motion(size);
+        resource(&frame.depth, ffx::usage::READ_ONLY, size)?;
+        resource(&frame.motion, ffx::usage::READ_ONLY, motion)?;
         Ok(())
     }
 }
@@ -359,6 +384,15 @@ const fn dimensions([width, height]: [u32; 2]) -> Dimensions {
 }
 
 impl History {
+    /// The part of the motion vectors that has to be there if this much is drawn.
+    const fn size_of_motion(&self, drawn: Dimensions) -> Dimensions {
+        if self.has_whole_motion {
+            self.whole
+        } else {
+            drawn
+        }
+    }
+
     fn run(
         &mut self,
         state: &mut State,
@@ -377,18 +411,17 @@ impl History {
         let elapsed = since.map_or(1.0 / 60.0, |since| (now - since).as_secs_f32());
         let size = dimensions(frame.size);
         let input = |texture| resource(texture, ffx::usage::READ_ONLY, size);
-        let of_motion = if self.has_whole_motion {
-            self.whole
-        } else {
-            size
-        };
         let pair = |[x, y]: [f32; 2]| Coords { x, y };
         let dispatch = ffx::DispatchUpscale {
             header: Header::new(ffx::DISPATCH_UPSCALE),
             command_buffer: vk::CommandBuffer::null(),
             color: input(color)?,
             depth: input(&frame.depth)?,
-            motion_vectors: resource(&frame.motion, ffx::usage::READ_ONLY, of_motion)?,
+            motion_vectors: resource(
+                &frame.motion,
+                ffx::usage::READ_ONLY,
+                self.size_of_motion(size),
+            )?,
             exposure: Resource::NONE,
             reactive: Resource::NONE,
             transparency_and_composition: Resource::NONE,
