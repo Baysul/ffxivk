@@ -126,7 +126,12 @@ pub(crate) enum Garbage {
 struct Pending {
     /// Images that have no layout yet.
     images: Vec<(vk::Image, vk::ImageAspectFlags)>,
-    copies: Vec<(vk::Image, BufferPiece, Vec<vk::BufferImageCopy2<'static>>)>,
+    copies: Vec<(
+        vk::Image,
+        Home,
+        BufferPiece,
+        Vec<vk::BufferImageCopy2<'static>>,
+    )>,
 }
 
 /// How the shaders of a pipeline come together.
@@ -372,7 +377,7 @@ impl Device {
                 self.gpu.device().cmd_pipeline_barrier2(commands, &info);
             }
             let mut untouched: FxHashSet<_> = images.iter().map(|(image, _)| *image).collect();
-            for (image, piece, regions) in &copies {
+            for (image, _, piece, regions) in &copies {
                 if !untouched.remove(image) {
                     self.gpu.full_barrier(commands);
                 }
@@ -387,8 +392,9 @@ impl Device {
                 self.gpu.full_barrier(commands);
             }
         }
-        let used = copies.into_iter().map(|(_, piece, _)| piece);
-        let used = used.map(|piece| (frame, Garbage::Buffer(Home::Filling, piece)));
+        let used = copies
+            .into_iter()
+            .map(|(_, home, piece, _)| (frame, Garbage::Buffer(home, piece)));
         lock(&self.garbage).extend(used);
         frame
     }
@@ -404,11 +410,19 @@ impl Device {
 
     /// The same, with data in the form that [`Texture::copies`] describes.
     pub fn fill_with(&self, texture: &Texture, data: &[u8]) -> Result<()> {
-        let piece = self.pool(Home::Filling).take(data.len() as u64)?;
+        let size = data.len() as u64;
+        let (home, piece) = match self.pool(Home::Filling).take(size) {
+            Ok(piece) => (Home::Filling, piece),
+            // Under VRAM pressure, fall back to cached host memory instead of dropping the texture.
+            Err(_) => (
+                Home::ChangingCached,
+                self.pool(Home::ChangingCached).take(size)?,
+            ),
+        };
         let slice = piece.slice;
         // SAFETY: the piece is new.
         unsafe { slice.write(data) };
-        let copy = (texture.image, piece, texture.copies(slice.offset));
+        let copy = (texture.image, home, piece, texture.copies(slice.offset));
         lock(&self.pending).copies.push(copy);
         Ok(())
     }
