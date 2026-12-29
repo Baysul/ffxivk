@@ -1,0 +1,42 @@
+[package]
+name = "ffxivk-d3d11"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "d3d11"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+ash = { package = "lye", version = "0.1" }
+ffxivk-backend = { path = "../ffxivk-backend" }
+ffxivk-cmd-ir = { path = "../ffxivk-cmd-ir" }
+ffxivk-core = { path = "../ffxivk-core" }
+ffxivk-engine-opt = { path = "../ffxivk-engine-opt" }
+ffxivk-gpu = { path = "../ffxivk-gpu" }
+ffxivk-shaders = { path = "../ffxivk-shaders" }
+ffxivk-upscale = { path = "../ffxivk-upscale" }
+libmimalloc-sys = "3.7.3"
+mimalloc = "3.7.3"
+windows-core = "0.101"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+]
+
+[lints]
+workspace = true
