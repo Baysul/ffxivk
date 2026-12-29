@@ -45,6 +45,8 @@ pub struct Options {
     at_once: bool,
     /// How often to build and record the frame, instead of running it.
     bench: usize,
+    /// How often the GPU runs the passes again after `at_once`, to measure how long they take.
+    times: u32,
     /// Copies of 24-bit depth keep the 32 bits that the GPU has, and what is read back is cut off instead of rounded. DXVK
     /// does both on RADV, and D3D11 asks for neither. This is for comparing with DXVK to the last bit.
     like_dxvk: bool,
@@ -66,6 +68,7 @@ impl Options {
             chained: false,
             at_once: false,
             bench: 0,
+            times: 0,
             like_dxvk: false,
             fast_link: false,
             passes: Self::ALL,
@@ -84,11 +87,15 @@ impl Options {
                 None if option == "fast-link" => parsed.fast_link = true,
                 Some(("passes", text)) => parsed.passes = range(text)?,
                 Some(("bench", text)) => parsed.bench = text.parse().ok()?,
+                // More could take so long that the kernel resets the GPU.
+                Some(("times", text)) => {
+                    parsed.times = text.parse().ok().filter(|times| *times <= 100)?;
+                }
                 Some(("draws", text)) => parsed.draws = range(text)?,
                 _ => return None,
             }
         }
-        Some(parsed)
+        (parsed.times == 0 || parsed.at_once).then_some(parsed)
     }
 }
 
@@ -197,7 +204,10 @@ pub fn run(
         run.access.write(&contents)?;
     }
     if options.at_once {
-        run.at_once(to_run)?;
+        run.at_once(to_run.clone())?;
+        if options.times != 0 {
+            run.time(to_run)?;
+        }
     } else {
         run.one_by_one(to_run)?;
     }
@@ -275,6 +285,67 @@ impl<E: Fn(usize, u64) -> io::Result<Vec<u8>>> Run<'_, E> {
             // SAFETY: the command buffer is new. Skipped passes have what the reference has.
             unsafe { recorder.steps(steps, self.options.draws.clone()) }
         })
+    }
+
+    /// Measures how long the GPU takes for passes that ran before. All runs are in one submission, so that the clock stays up. Each
+    /// goes on with what the last one left, which is not quite the recorded frame.
+    fn time(&self, passes: Range<usize>) -> Result<()> {
+        let gpu = self.device.gpu;
+        let count = self.options.times + 1;
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(count);
+        // SAFETY: the info is complete.
+        let pool = unsafe { gpu.device().create_query_pool(&info, None) }?;
+        let steps = &self.built.steps[passes];
+        let steps =
+            steps.first().map_or(0, |first| first.start)..steps.last().map_or(0, |last| last.end);
+        let recorder = |commands| Recorder {
+            device: self.device,
+            frame: &self.built.frame,
+            commands,
+        };
+        let done = gpu.run(|commands| {
+            // SAFETY: the command buffer is recording, and nothing else uses the pool. The passes ran like this before, and
+            // each run waits for the last one.
+            unsafe {
+                gpu.device().cmd_reset_query_pool(commands, pool, 0, count);
+                for number in 0..count {
+                    if number != 0 {
+                        recorder(commands).steps(steps.clone(), Options::ALL)?;
+                    }
+                    gpu.full_barrier(commands);
+                    let stages = vk::PipelineStageFlags2::ALL_COMMANDS;
+                    gpu.device()
+                        .cmd_write_timestamp2(commands, stages, pool, number);
+                }
+            }
+            Ok(())
+        });
+        let mut ticks = vec![0_u64; count as usize];
+        // SAFETY: `Gpu::run` waits for the GPU, and nobody uses the pool any more.
+        let read = unsafe {
+            let flags = vk::QueryResultFlags::TYPE_64;
+            let read = done.and_then(|()| {
+                let device = gpu.device();
+                Ok(device.get_query_pool_results(pool, 0, &mut ticks, flags)?)
+            });
+            gpu.device().destroy_query_pool(pool, None);
+            read
+        };
+        read?;
+        let mut times: Vec<_> = ticks
+            .windows(2)
+            .map(|pair| gpu.nanoseconds(pair[1] - pair[0]) as f64 / 1e6)
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "GPU: {:.3} ms at best, {:.3} in the middle of {}",
+            times[0],
+            times[times.len() / 2],
+            times.len()
+        );
+        Ok(())
     }
 
     /// Compares what a pass left in resources, and returns what should be there for those that differ.

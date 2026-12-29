@@ -31,7 +31,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "usage: check <recording>\n       commands <recording>\n       passes <recording>\n       replay <recording> [<directory for what differs>]\n       \
                      reference <recording> <directory>\n       \
-                     vulkan <recording> <reference> <libffxivk_dxbc.so> [real-gpu] [chained | at-once] [like-dxvk] [fast-link] [bench=<times>] [passes=<first>..<end>] [draws=<first>..<end>]";
+                     vulkan <recording> <reference> <libffxivk_dxbc.so> [real-gpu] [chained | at-once [times=<times>]] [like-dxvk] [fast-link] [bench=<times>] [passes=<first>..<end>] [draws=<first>..<end>]";
 
 fn main() -> Result<()> {
     let arguments: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
