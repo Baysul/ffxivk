@@ -121,8 +121,7 @@ impl DxbcSpirv {
             let compile: Symbol<DxbcCompile> = library.get(b"ffxivk_dxbc_compile")?;
             *compile as *const c_void
         };
-        let actual = module_path(compile_addr).or_else(|| resolved.is_file().then_some(resolved));
-        let fingerprint = actual
+        let fingerprint = module_path(compile_addr)
             .and_then(|file| std::fs::read(file).ok())
             .map(|bytes| fingerprint_of(&bytes));
         Ok(Self {

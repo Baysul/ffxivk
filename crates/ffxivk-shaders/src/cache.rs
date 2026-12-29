@@ -1,8 +1,9 @@
 //! On-disk cache for translated SPIR-V shaders.
 //!
 //! All entries live in one append-only file, compressed with LZ4 and keyed by the BLAKE3 hash of the descriptor set and DXBC
-//! bytes. The file header carries the compiler binary's fingerprint so any compiler or binding change starts a fresh cache.
-//! Only a small offset index stays in memory.
+//! bytes. The file header carries a per-initialization generation nonce and the compiler binary's fingerprint so any compiler
+//! or binding change starts a fresh cache, and concurrent resets are detected unambiguously. Only a small offset index stays
+//! in memory.
 
 use crate::{Compiler, Result};
 use bytemuck::allocation::pod_collect_to_vec;
@@ -11,12 +12,17 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::{Mutex, PoisonError, RwLock},
+    sync::{
+        Mutex, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAGIC: [u8; 8] = *b"FFXIVKSC";
-const VERSION: u32 = 1;
-const HEADER_LEN: usize = 48;
+const VERSION: u32 = 2;
+/// 8-byte magic + 4-byte version + 4-byte reserved + 8-byte generation nonce + 32-byte compiler fingerprint.
+const HEADER_LEN: usize = 56;
 const ENTRY_HEADER_LEN: usize = 48;
 /// Guard against corrupted lengths on disk.
 const MAX_SHADER_BYTES: u32 = 16 << 20;
@@ -30,8 +36,12 @@ struct Entry {
     tag: [u8; 8],
 }
 
+type Index = FxHashMap<[u8; 32], Entry>;
+
 struct FileState {
     file: File,
+    /// Generation nonce written when this cache file was initialized.
+    generation: [u8; 8],
     /// Verified file length through the last valid entry known to this process.
     known_len: u64,
 }
@@ -44,9 +54,9 @@ enum ReadOutcome {
 
 pub struct DiskCache<C> {
     inner: C,
-    header: [u8; HEADER_LEN],
+    fingerprint: [u8; 32],
     file: Mutex<FileState>,
-    index: RwLock<FxHashMap<[u8; 32], Entry>>,
+    index: RwLock<Index>,
 }
 
 impl<C> DiskCache<C> {
@@ -57,12 +67,11 @@ impl<C> DiskCache<C> {
         fingerprint: [u8; 32],
         path: &Path,
     ) -> std::result::Result<Self, (C, io::Error)> {
-        let header = make_header(fingerprint);
-        match open_file(header, path) {
-            Ok((file, known_len, index)) => Ok(Self {
+        match open_file(fingerprint, path) {
+            Ok((state, index)) => Ok(Self {
                 inner,
-                header,
-                file: Mutex::new(FileState { file, known_len }),
+                fingerprint,
+                file: Mutex::new(state),
                 index: RwLock::new(index),
             }),
             Err(error) => Err((inner, error)),
@@ -154,39 +163,60 @@ impl<C> DiskCache<C> {
             let mut current = [0u8; HEADER_LEN];
             state.file.seek(SeekFrom::Start(0))?;
             state.file.read_exact(&mut current)?;
-            if current != self.header {
+            let Some(disk_gen) = parse_matching_header(&current, &self.fingerprint) else {
                 return Err(io::Error::other("cache file belongs to another compiler"));
-            }
+            };
             let file_len = state.file.metadata()?.len();
             if file_len < HEADER_LEN as u64 {
                 return Err(io::Error::other("cache file header missing"));
             }
-            // Resync if another process appended entries, reset the file, or crashed leaving a torn tail.
-            if file_len != state.known_len {
-                let known = state.known_len;
-                if file_len > known {
-                    let mut peer = FxHashMap::default();
-                    let valid_len = scan_tail(&mut state.file, known, file_len, &mut peer)?;
-                    self.index
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .extend(peer);
-                    state.known_len = valid_len;
+            let known = state.known_len;
+            let same_generation = disk_gen == state.generation && file_len >= known;
+            // Resync if another process reset/recreated the file, appended entries, or crashed leaving a torn tail.
+            if !same_generation {
+                let mut fresh = FxHashMap::default();
+                let valid_len =
+                    scan_tail(&mut state.file, HEADER_LEN as u64, file_len, &mut fresh)?;
+                let generation = if valid_len < file_len {
+                    // Rotate generation BEFORE truncating so no crash window can leave a shortened file under the old generation.
+                    let next = new_generation(&self.fingerprint);
+                    let header = make_header(next, self.fingerprint);
+                    state.file.seek(SeekFrom::Start(0))?;
+                    state.file.write_all(&header)?;
+                    state.file.set_len(valid_len)?;
+                    next
                 } else {
-                    let mut fresh = FxHashMap::default();
-                    let valid_len =
-                        scan_tail(&mut state.file, HEADER_LEN as u64, file_len, &mut fresh)?;
-                    *self.index.write().unwrap_or_else(PoisonError::into_inner) = fresh;
-                    state.known_len = valid_len;
+                    disk_gen
+                };
+                *self.index.write().unwrap_or_else(PoisonError::into_inner) = fresh;
+                state.generation = generation;
+                state.known_len = valid_len;
+            } else if file_len > known {
+                let mut peer = FxHashMap::default();
+                let valid_len = scan_tail(&mut state.file, known, file_len, &mut peer)?;
+                if valid_len < file_len {
+                    // Rotate generation BEFORE truncating so any running peer rescans from the start.
+                    let next = new_generation(&self.fingerprint);
+                    let header = make_header(next, self.fingerprint);
+                    state.file.seek(SeekFrom::Start(0))?;
+                    state.file.write_all(&header)?;
+                    state.file.set_len(valid_len)?;
+                    state.generation = next;
                 }
-                if self
+                self.index
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(peer);
+                state.known_len = valid_len;
+            }
+            if (!same_generation || file_len > known)
+                && self
                     .index
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .contains_key(&key)
-                {
-                    return Ok(None);
-                }
+            {
+                return Ok(None);
             }
             let start = state.known_len;
             state.file.seek(SeekFrom::Start(start))?;
@@ -270,18 +300,47 @@ fn entry_tag(key: &[u8; 32], raw_bytes: u32, packed_bytes: u32, packed: &[u8]) -
     tag
 }
 
-fn make_header(fingerprint: [u8; 32]) -> [u8; HEADER_LEN] {
+fn new_generation(fingerprint: &[u8; 32]) -> [u8; 8] {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ffxivk-cache-gen");
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    hasher.update(&now.to_le_bytes());
+    hasher.update(&(std::ptr::from_ref(&hasher).addr()).to_le_bytes());
+    hasher.update(fingerprint);
+    let digest = hasher.finalize();
+    let mut generation = [0u8; 8];
+    generation.copy_from_slice(&digest.as_bytes()[..8]);
+    generation
+}
+
+fn make_header(generation: [u8; 8], fingerprint: [u8; 32]) -> [u8; HEADER_LEN] {
     let mut header = [0u8; HEADER_LEN];
     header[..8].copy_from_slice(&MAGIC);
     header[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    header[16..48].copy_from_slice(&fingerprint);
+    header[16..24].copy_from_slice(&generation);
+    header[24..56].copy_from_slice(&fingerprint);
     header
 }
 
-fn open_file(
-    expected: [u8; HEADER_LEN],
-    path: &Path,
-) -> io::Result<(File, u64, FxHashMap<[u8; 32], Entry>)> {
+fn parse_matching_header(header: &[u8; HEADER_LEN], fingerprint: &[u8; 32]) -> Option<[u8; 8]> {
+    if header[..8] != MAGIC
+        || header[8..12] != VERSION.to_le_bytes()
+        || header[12..16] != [0; 4]
+        || &header[24..56] != fingerprint
+    {
+        return None;
+    }
+    let mut generation = [0u8; 8];
+    generation.copy_from_slice(&header[16..24]);
+    Some(generation)
+}
+
+fn open_file(fingerprint: [u8; 32], path: &Path) -> io::Result<(FileState, Index)> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -294,44 +353,68 @@ fn open_file(
         .truncate(false)
         .open(path)?;
     file.lock()?;
-    let scanned = scan_or_reset(&mut file, expected);
+    let scanned = scan_or_reset(&mut file, fingerprint);
     _ = file.unlock();
-    let (index, known_len) = scanned?;
-    Ok((file, known_len, index))
+    let (index, generation, known_len) = scanned?;
+    Ok((
+        FileState {
+            file,
+            generation,
+            known_len,
+        },
+        index,
+    ))
 }
 
-fn scan_or_reset(
-    file: &mut File,
-    expected: [u8; HEADER_LEN],
-) -> io::Result<(FxHashMap<[u8; 32], Entry>, u64)> {
+fn scan_or_reset(file: &mut File, fingerprint: [u8; 32]) -> io::Result<(Index, [u8; 8], u64)> {
     let len = file.metadata()?.len();
-    let mut header = [0u8; HEADER_LEN];
-    let matches = if len >= HEADER_LEN as u64 {
+    if len == 0 {
+        let generation = new_generation(&fingerprint);
+        let header = make_header(generation, fingerprint);
         file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut header)?;
-        header == expected
+        file.write_all(&header)?;
+        return Ok((FxHashMap::default(), generation, HEADER_LEN as u64));
+    }
+    let mut header = [0u8; HEADER_LEN];
+    let read_len = len.min(HEADER_LEN as u64) as usize;
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header[..read_len])?;
+    // Never overwrite an unrelated nonempty file if `FFXIVK_CACHE` was misconfigured.
+    if read_len < MAGIC.len() || header[..MAGIC.len()] != MAGIC {
+        return Err(io::Error::other("not a shader cache file"));
+    }
+    let generation = if read_len == HEADER_LEN {
+        parse_matching_header(&header, &fingerprint)
     } else {
-        false
+        None
     };
-    if !matches {
+    let Some(generation) = generation else {
+        let generation = new_generation(&fingerprint);
+        let fresh = make_header(generation, fingerprint);
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(&expected)?;
-        return Ok((FxHashMap::default(), HEADER_LEN as u64));
-    }
+        file.write_all(&fresh)?;
+        return Ok((FxHashMap::default(), generation, HEADER_LEN as u64));
+    };
     let mut index = FxHashMap::default();
     let valid_len = scan_tail(file, HEADER_LEN as u64, len, &mut index)?;
-    Ok((index, valid_len))
+    let generation = if valid_len < len {
+        // Rotate generation BEFORE truncating so no crash window can leave a shortened file under the old generation.
+        let next = new_generation(&fingerprint);
+        let updated = make_header(next, fingerprint);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&updated)?;
+        file.set_len(valid_len)?;
+        next
+    } else {
+        generation
+    };
+    Ok((index, generation, valid_len))
 }
 
 /// Scans records from `start` through `len`, verifies the final record's payload hash (restoring any earlier entry on a
-/// torn duplicate), trims any trailing partial record, and returns the verified file length.
-fn scan_tail(
-    file: &mut File,
-    start: u64,
-    len: u64,
-    index: &mut FxHashMap<[u8; 32], Entry>,
-) -> io::Result<u64> {
+/// torn duplicate), and returns the verified boundary without truncating (callers rotate generation before truncating).
+fn scan_tail(file: &mut File, start: u64, len: u64, index: &mut Index) -> io::Result<u64> {
     let mut pos = start;
     let mut last: Option<(u64, [u8; 32], Entry, Option<Entry>)> = None;
     let mut raw_header = [0u8; ENTRY_HEADER_LEN];
@@ -366,12 +449,15 @@ fn scan_tail(
         pos = next;
     }
 
-    // Verify the final entry's payload hash so a torn write at the tail is trimmed cleanly.
+    // Verify the final entry's payload hash so a torn write at the tail is trimmed cleanly without masking I/O errors.
     if let Some((entry_start, key, entry, prev)) = last {
         let mut packed = vec![0u8; entry.packed_bytes as usize];
-        let ok = file.seek(SeekFrom::Start(entry.offset)).is_ok()
-            && file.read_exact(&mut packed).is_ok()
-            && entry_tag(&key, entry.raw_bytes, entry.packed_bytes, &packed) == entry.tag;
+        file.seek(SeekFrom::Start(entry.offset))?;
+        let ok = match file.read_exact(&mut packed) {
+            Ok(()) => entry_tag(&key, entry.raw_bytes, entry.packed_bytes, &packed) == entry.tag,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+            Err(error) => return Err(error),
+        };
         if !ok {
             if let Some(previous) = prev {
                 index.insert(key, previous);
@@ -380,9 +466,6 @@ fn scan_tail(
             }
             pos = entry_start;
         }
-    }
-    if pos < len {
-        file.set_len(pos)?;
     }
     Ok(pos)
 }
