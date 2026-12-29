@@ -224,9 +224,14 @@ fn half(bits: u16) -> f32 {
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
     let (exponent, mantissa) = (i32::from(bits >> 10 & 0x1F), f32::from(bits & 0x3FF));
     sign * match exponent {
-        0 => mantissa * 2.0_f32.powi(-24),
+        0 => mantissa * power(-24),
         0x1F if mantissa == 0.0 => f32::INFINITY,
         0x1F => f32::NAN,
-        _ => (mantissa / 1024.0 + 1.0) * 2.0_f32.powi(exponent - 15),
+        _ => (mantissa / 1024.0 + 1.0) * power(exponent - 15),
     }
+}
+
+/// 2 to the power of something from -126 to 127. This runs for each draw, where `powi` takes too long.
+const fn power(exponent: i32) -> f32 {
+    f32::from_bits(((exponent + 127) as u32) << 23)
 }

@@ -973,11 +973,12 @@ impl Context {
     ) -> Result<Option<Shader>, Missing> {
         const WHAT: &str = "a shader";
         let bound = &mut self.bound.stages[stage as usize];
-        bound.constants = [Constants::default(); CONSTANT_SLOTS];
         if address.is_null() {
+            // Its constants can stay, because nobody reads them without a shader.
             bound.shader = Address(0);
             return Ok(None);
         }
+        bound.constants = [Constants::default(); CONSTANT_SLOTS];
         let shader: Shader = get(memory, address, WHAT)?;
         let object = if stage == Stage::Vertex {
             offset_of!(VertexShader, object)
