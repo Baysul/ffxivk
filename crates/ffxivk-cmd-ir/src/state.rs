@@ -2,6 +2,30 @@
 
 use crate::{Address, layout};
 use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Stage {
+    Vertex,
+    Hull,
+    Domain,
+    Geometry,
+    Pixel,
+    Compute,
+}
+
+impl Stage {
+    pub const COUNT: usize = 6;
+    /// In the order of their numbers.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Vertex,
+        Self::Hull,
+        Self::Domain,
+        Self::Geometry,
+        Self::Pixel,
+        Self::Compute,
+    ];
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -98,11 +122,16 @@ layout!(ResourceBinding, size 0x18, { texture @ 0x08, sampler @ 0x10 });
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct VertexStream {
     pub buffer: Address,
-    /// Stride in bits 0..8, byte offset in bits 8..32, and a flag in bit 32 that selects the input layout variant.
+    /// Stride in bits 0..8, byte offset in bits 8..32, and in bit 32 whether it steps once per instance.
     pub packed: u64,
 }
 
 impl VertexStream {
+    pub const NONE: Self = Self {
+        buffer: Address(0),
+        packed: 0,
+    };
+
     pub const fn stride(&self) -> u32 {
         (self.packed & 0xFF) as u32
     }
@@ -111,8 +140,8 @@ impl VertexStream {
         (self.packed >> 8 & 0xFF_FFFF) as u32
     }
 
-    /// INFERRED: per-instance stepping. Confirmed only as an input to the layout lookup.
-    pub const fn layout_flag(&self) -> bool {
+    /// Only in an instanced draw.
+    pub const fn steps_per_instance(&self) -> bool {
         self.packed >> 32 & 1 != 0
     }
 }

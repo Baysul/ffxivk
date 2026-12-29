@@ -1,19 +1,7 @@
 //! The calls on `ID3D11DeviceContext` that a recording keeps. Objects are addresses, and zero is null.
 
+pub use ffxivk_cmd_ir::{shape::Region, state::Stage};
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Stage {
-    Vertex,
-    Hull,
-    Domain,
-    Geometry,
-    Pixel,
-    Compute,
-}
-
-/// Left, top, front, right, bottom, back.
-pub type Region = [u32; 6];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Call {

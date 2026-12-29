@@ -2,20 +2,33 @@
 
 use crate::descriptor_heap;
 use ash::{Device, Entry, Instance, TaggedStructure as _, ext, khr, vk};
-use std::{error::Error, ffi::CStr};
+use std::{
+    error::Error,
+    ffi::CStr,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 pub type HeapProperties = vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'static>;
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const API_VERSION: u32 = vk::make_api_version(0, 1, 4, 0);
-const EXTENSIONS: [&CStr; 7] = [
+const EXTENSIONS: [&CStr; 10] = [
     khr::maintenance5::NAME,
+    khr::pipeline_library::NAME,
+    ext::graphics_pipeline_library::NAME,
     ext::descriptor_heap::NAME,
+    ext::custom_border_color::NAME,
     ext::depth_bias_control::NAME,
     ext::depth_clip_enable::NAME,
     ext::dynamic_rendering_unused_attachments::NAME,
     ext::robustness2::NAME,
     ext::shader_stencil_export::NAME,
+];
+
+/// What AMD's upscalers use where the GPU has it. We do not.
+const OPTIONAL: [&CStr; 2] = [
+    c"VK_KHR_compute_shader_derivatives",
+    khr::cooperative_matrix::NAME,
 ];
 
 /// The one layout that images are in for as long as they exist. It allows every use, so nobody has to keep track.
@@ -25,8 +38,8 @@ pub const LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
 pub enum Memory {
     /// In the GPU's own memory, and the CPU writes to it. Reading it back on the CPU is slow.
     Upload,
-    /// Read by the CPU.
-    Readback,
+    /// In the CPU's memory, where it can read fast. The GPU reaches it over the bus.
+    Cached,
     Device,
 }
 
@@ -34,23 +47,122 @@ pub enum Memory {
 /// needs that: where a copy to half the size samples exactly between four texels, other programs get another one of them.
 const ENGINE: &CStr = c"ffxivk, with the D3D11 rules of DXVK";
 
+/// For commands that run on their own, while the caller waits.
+struct Once {
+    pool: vk::CommandPool,
+    fence: vk::Fence,
+}
+
 /// The handles belong together and the sizes to the device, so others can read but not replace them.
 pub struct Gpu {
-    _entry: Entry,
+    entry: Entry,
     instance: Instance,
+    physical: vk::PhysicalDevice,
     device: Device,
     heaps: descriptor_heap::Device,
     heap_properties: HeapProperties,
+    storage_alignment: vk::DeviceSize,
+    /// Nanoseconds.
+    timestamp_period: f32,
+    has_derivatives: bool,
     depth_bias: ext::depth_bias_control::Device,
     maintenance5: khr::maintenance5::Device,
-    queue: vk::Queue,
+    /// Vulkan lets one thread at a time use it.
+    queue: Mutex<vk::Queue>,
     memory: vk::PhysicalDeviceMemoryProperties,
-    pool: vk::CommandPool,
-    fence: vk::Fence,
+    once: Mutex<Once>,
     pub name: String,
 }
 
+/// A device's UUID.
+pub type Identity = [u8; vk::UUID_SIZE as usize];
+
+/// Which GPU to use.
+#[derive(Debug, Clone, Copy)]
+pub enum Choice {
+    /// `DISCRETE_GPU` is the real one, which also runs the desktop: a shader that reads a bad address there can take the
+    /// whole session down. `CPU` is the software renderer, where the same mistake only ends this process.
+    Kind(vk::PhysicalDeviceType),
+    /// By its numbers, which DXGI has, too.
+    Ids { vendor: u32, device: u32 },
+    /// By what [`identity`] gives for the device of another instance.
+    Identity(Identity),
+}
+
+impl Choice {
+    /// # Safety
+    /// The device is one of this instance.
+    unsafe fn fits(self, instance: &Instance, physical: vk::PhysicalDevice) -> bool {
+        // SAFETY: the caller guarantees it.
+        let (properties, identity) = unsafe { describe(instance, physical) };
+        match self {
+            Self::Kind(kind) => properties.device_type == kind,
+            Self::Ids { vendor, device } => {
+                (properties.vendor_id, properties.device_id) == (vendor, device)
+            }
+            Self::Identity(wanted) => identity == wanted,
+        }
+    }
+}
+
+/// # Safety
+/// The device is one of this instance.
+unsafe fn describe(
+    instance: &Instance,
+    physical: vk::PhysicalDevice,
+) -> (vk::PhysicalDeviceProperties, Identity) {
+    let mut v11 = vk::PhysicalDeviceVulkan11Properties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut v11);
+    // SAFETY: the caller guarantees it.
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    let properties = properties.properties;
+    (properties, v11.device_uuid)
+}
+
+/// What a device has in common with itself in other instances, whatever it is called there.
+///
+/// # Safety
+/// The device is one of this instance, which is alive.
+pub unsafe fn identity(instance: vk::Instance, physical: vk::PhysicalDevice) -> Result<Identity> {
+    let entry = load()?;
+    // SAFETY: the caller guarantees it.
+    Ok(unsafe {
+        let instance = Instance::load(entry.static_fn(), instance);
+        describe(&instance, physical).1
+    })
+}
+
+fn load() -> Result<Entry> {
+    // DXVK takes Wine's own library, too. Programs that change what a game does with Vulkan look for the usual one, and
+    // they have to do with DXGI here.
+    #[cfg(windows)]
+    // SAFETY: Wine makes this library, and it is the same as the usual one there.
+    if let Ok(entry) = unsafe { Entry::load_from("winevulkan.dll") } {
+        return Ok(entry);
+    }
+    // SAFETY: the usual library is Vulkan.
+    Ok(unsafe { Entry::load() }?)
+}
+
+/// What the instance needs to show images in a window.
+const PRESENTING: [&CStr; 2] = [khr::surface::NAME, khr::win32_surface::NAME];
+
+/// The family of the only queue that is used.
+pub const QUEUE_FAMILY: u32 = 0;
+
 impl Gpu {
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    pub fn instance(&self) -> &Instance {
+        &self.instance
+    }
+
+    pub fn physical(&self) -> vk::PhysicalDevice {
+        self.physical
+    }
+
     pub fn device(&self) -> &Device {
         &self.device
     }
@@ -63,6 +175,21 @@ impl Gpu {
         &self.heap_properties
     }
 
+    /// Storage buffers start at a multiple of this.
+    pub fn storage_alignment(&self) -> vk::DeviceSize {
+        self.storage_alignment
+    }
+
+    /// Whether compute shaders can have derivatives (`VK_KHR_compute_shader_derivatives`).
+    pub fn has_derivatives(&self) -> bool {
+        self.has_derivatives
+    }
+
+    /// What the GPU's clock says, in nanoseconds.
+    pub fn nanoseconds(&self, ticks: u64) -> u64 {
+        (ticks as f64 * f64::from(self.timestamp_period)) as u64
+    }
+
     pub fn depth_bias(&self) -> &ext::depth_bias_control::Device {
         &self.depth_bias
     }
@@ -71,40 +198,47 @@ impl Gpu {
         &self.maintenance5
     }
 
-    /// `DISCRETE_GPU` is the real one, which also runs the desktop: a shader that reads a bad address there can take the
-    /// whole session down. `CPU` is the software renderer, where the same mistake only ends this process. There is no
-    /// fallback from one to the other.
-    pub fn new(kind: vk::PhysicalDeviceType) -> Result<Self> {
+    /// There is no fallback to another device than the one that is asked for.
+    pub fn new(choice: Choice, presents: bool) -> Result<Self> {
         // SAFETY: plain Vulkan setup; every handle is used only while its parent is alive.
         unsafe {
-            let entry = Entry::load()?;
+            let entry = load()?;
             let app = vk::ApplicationInfo::default()
                 .api_version(API_VERSION)
                 .engine_name(ENGINE);
+            let names = if presents { &PRESENTING[..] } else { &[] };
+            let names: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
             let instance = entry.create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app),
+                &vk::InstanceCreateInfo::default()
+                    .application_info(&app)
+                    .enabled_extension_names(&names),
                 None,
             )?;
             let physical = instance
                 .enumerate_physical_devices()?
                 .into_iter()
-                .find(|physical| {
-                    let properties = instance.get_physical_device_properties(*physical);
-                    properties.device_type == kind
-                })
-                .ok_or_else(|| format!("no device of the kind {kind:?}"))?;
+                .find(|physical| choice.fits(&instance, *physical))
+                .ok_or_else(|| format!("no Vulkan device for {choice:?}"))?;
             let available = instance.enumerate_device_extension_properties(physical, None)?;
-            for name in EXTENSIONS {
-                if !available
-                    .iter()
-                    .any(|extension| extension.extension_name_as_c_str() == Ok(name))
-                {
-                    return Err(format!("{name:?} is not supported").into());
-                }
+            let mut names = EXTENSIONS.to_vec();
+            if presents {
+                names.push(khr::swapchain::NAME);
             }
+            let has = |name: &CStr| {
+                let mut names = available.iter().map(|one| one.extension_name_as_c_str());
+                names.any(|one| one == Ok(name))
+            };
+            if let Some(name) = names.iter().find(|name| !has(name)) {
+                return Err(format!("{name:?} is not supported").into());
+            }
+            let [has_derivatives, has_matrices] = OPTIONAL.map(has);
+            names.extend(OPTIONAL.into_iter().filter(|name| has(name)));
 
             let mut heaps =
                 vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(true);
+            let mut borders = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
+                .custom_border_colors(true)
+                .custom_border_color_without_format(true);
             let mut maintenance5 =
                 vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
             let mut depth_bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default()
@@ -113,6 +247,8 @@ impl Gpu {
                 .least_representable_value_force_unorm_representation(true);
             let mut depth_clip =
                 vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
+            let mut libraries = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
+                .graphics_pipeline_library(true);
             let mut unused =
                 vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
                     .dynamic_rendering_unused_attachments(true);
@@ -127,34 +263,50 @@ impl Gpu {
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+            // The extension of all makers kept the structure of the one that was NVIDIA's.
+            let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
+            let mut matrices = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push(&mut v11)
                 .push(&mut v12)
                 .push(&mut v13);
+            if has_derivatives {
+                features = features.push(&mut derivatives);
+            }
+            if has_matrices {
+                features = features.push(&mut matrices);
+            }
             instance.get_physical_device_features2(physical, &mut features);
 
             let queues = [vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(0)
+                .queue_family_index(QUEUE_FAMILY)
                 .queue_priorities(&[1.0])];
-            let names = EXTENSIONS.map(CStr::as_ptr);
+            let names: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&names)
                 .push(&mut heaps)
+                .push(&mut borders)
                 .push(&mut maintenance5)
                 .push(&mut depth_bias)
                 .push(&mut depth_clip)
+                .push(&mut libraries)
                 .push(&mut unused)
                 .push(&mut robustness)
                 .push(&mut floats)
                 // `push` panics when the structure has a chain of its own.
                 .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
+            let has_derivatives =
+                has_derivatives && derivatives.compute_derivative_group_quads != 0;
 
             let mut heap_properties = HeapProperties::default();
             let mut properties =
                 vk::PhysicalDeviceProperties2::default().push(&mut heap_properties);
             instance.get_physical_device_properties2(physical, &mut properties);
+            let limits = &properties.properties.limits;
+            let storage_alignment = limits.min_storage_buffer_offset_alignment;
+            let timestamp_period = limits.timestamp_period;
             let name = properties
                 .properties
                 .device_name_as_c_str()?
@@ -163,19 +315,22 @@ impl Gpu {
             Ok(Self {
                 heaps: descriptor_heap::Device::new(&instance, &device),
                 heap_properties,
+                storage_alignment,
+                timestamp_period,
+                has_derivatives,
                 depth_bias: ext::depth_bias_control::Device::load(&instance, &device),
                 maintenance5: khr::maintenance5::Device::load(&instance, &device),
-                queue: device.get_device_queue(0, 0),
+                queue: Mutex::new(device.get_device_queue(QUEUE_FAMILY, 0)),
                 memory: instance.get_physical_device_memory_properties(physical),
-                pool: device.create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                )?,
-                fence: device.create_fence(&vk::FenceCreateInfo::default(), None)?,
+                once: Mutex::new(Once {
+                    pool: device
+                        .create_command_pool(&vk::CommandPoolCreateInfo::default(), None)?,
+                    fence: device.create_fence(&vk::FenceCreateInfo::default(), None)?,
+                }),
                 name,
-                _entry: entry,
+                entry,
                 instance,
+                physical,
                 device,
             })
         }
@@ -187,7 +342,7 @@ impl Gpu {
         const MAPPED: u32 = Flags::HOST_VISIBLE.as_raw() | Flags::HOST_COHERENT.as_raw();
         let wanted = Flags::from_raw(match memory {
             Memory::Upload => MAPPED | Flags::DEVICE_LOCAL.as_raw(),
-            Memory::Readback => MAPPED | Flags::HOST_CACHED.as_raw(),
+            Memory::Cached => MAPPED | Flags::HOST_CACHED.as_raw(),
             Memory::Device => Flags::DEVICE_LOCAL.as_raw(),
         });
         (0..self.memory.memory_type_count)
@@ -198,29 +353,90 @@ impl Gpu {
             .ok_or_else(|| format!("no memory type for {memory:?}").into())
     }
 
-    /// Records commands, submits them and waits until they are done.
+    /// Whether textures of this format can do all of this.
+    pub fn supports(&self, format: vk::Format, features: vk::FormatFeatureFlags2) -> bool {
+        let mut can = vk::FormatProperties3::default();
+        let mut properties = vk::FormatProperties2::default().push(&mut can);
+        // SAFETY: the device is one of this instance.
+        unsafe {
+            self.instance.get_physical_device_format_properties2(
+                self.physical,
+                format,
+                &mut properties,
+            );
+        }
+        can.optimal_tiling_features.contains(features)
+    }
+
+    /// How large the memory is that this kind comes from, in bytes.
+    pub fn memory_size(&self, memory: Memory) -> Result<vk::DeviceSize> {
+        let kind = self.memory.memory_types[self.memory_type(u32::MAX, memory)? as usize];
+        Ok(self.memory.memory_heaps[kind.heap_index as usize].size)
+    }
+
+    /// The queue, for as long as nobody else gets it.
+    pub fn queue(&self) -> MutexGuard<'_, vk::Queue> {
+        lock(&self.queue)
+    }
+
+    /// Records commands that are never submitted.
+    pub fn record(&self, record: impl FnOnce(vk::CommandBuffer) -> Result<()>) -> Result<()> {
+        let once = lock(&self.once);
+        let commands = self.recorded(&once, record)?;
+        // SAFETY: nobody else has the command buffer.
+        unsafe { self.device.free_command_buffers(once.pool, &[commands]) };
+        Ok(())
+    }
+
+    /// A new command buffer with what `record` puts into it.
+    fn recorded(
+        &self,
+        once: &Once,
+        record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
+    ) -> Result<vk::CommandBuffer> {
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(once.pool)
+            .command_buffer_count(1);
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the command buffer is only used here.
+        unsafe {
+            let commands = self.device.allocate_command_buffers(&info)?[0];
+            self.device.begin_command_buffer(commands, &begin)?;
+            record(commands)?;
+            self.device.end_command_buffer(commands)?;
+            Ok(commands)
+        }
+    }
+
+    /// Records commands, submits them and waits until they are done. The CPU can read what they wrote then. `record` must
+    /// not run others, and the caller must not have the [`Self::queue`].
     pub fn run(&self, record: impl FnOnce(vk::CommandBuffer) -> Result<()>) -> Result<()> {
+        let once = lock(&self.once);
+        let record = |commands| {
+            record(commands)?;
+            let barrier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            let info = vk::DependencyInfo::default().memory_barriers(&barrier);
+            // SAFETY: the command buffer is recording, and `record` ended all rendering that it began.
+            unsafe { self.device.cmd_pipeline_barrier2(commands, &info) };
+            Ok(())
+        };
+        let commands = [self.recorded(&once, record)?];
         // SAFETY: the command buffer is only used here, and the GPU is done with it at the end.
         unsafe {
-            let info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.pool)
-                .command_buffer_count(1);
-            let commands = self.device.allocate_command_buffers(&info)?;
-            self.device.begin_command_buffer(
-                commands[0],
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            record(commands[0])?;
-            self.device.end_command_buffer(commands[0])?;
             let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(commands[0])];
             let submit = [vk::SubmitInfo2::default().command_buffer_infos(&infos)];
-            self.device.queue_submit2(self.queue, &submit, self.fence)?;
+            self.device
+                .queue_submit2(*self.queue(), &submit, once.fence)?;
             // Without a time limit, because the caller may free what the commands use as soon as this returns. If they
             // hang the GPU, the kernel ends them, and this fails with a lost device.
-            self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            self.device.reset_fences(&[self.fence])?;
-            self.device.free_command_buffers(self.pool, &commands);
+            self.device.wait_for_fences(&[once.fence], true, u64::MAX)?;
+            self.device.reset_fences(&[once.fence])?;
+            self.device.free_command_buffers(once.pool, &commands);
         }
         Ok(())
     }
@@ -241,12 +457,18 @@ impl Gpu {
     }
 }
 
+/// Nothing here is left half done by a panic.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: everything else made from the device borrows it, and so is gone.
         unsafe {
-            self.device.destroy_fence(self.fence, None);
-            self.device.destroy_command_pool(self.pool, None);
+            let once = lock(&self.once);
+            self.device.destroy_fence(once.fence, None);
+            self.device.destroy_command_pool(once.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

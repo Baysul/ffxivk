@@ -1,9 +1,11 @@
 //! Gate 1: looks into a recorded frame, and replays its D3D11 calls.
 //!
 //! `check` works anywhere. It says what a recording holds, and whether each D3D11 draw can be traced back to a command
-//! in the queue. `passes` lists what each pass reads and writes. `replay` needs Windows or Wine with DXVK. It runs the calls on a new device and compares every resource
+//! in the queue. `commands` runs the queue through our own version of the engine's context, and compares everything that it
+//! binds with the calls. `passes` lists what each pass reads and writes. `replay` needs Windows or Wine with DXVK. It runs the calls on a new device and compares every resource
 //! that the frame wrote with what the game had at the end. `reference` runs them too, and saves what every pass wrote.
 
+mod commands;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
@@ -11,9 +13,10 @@ mod replay;
 #[cfg(not(windows))]
 mod vulkan;
 
+use ffxivk_cmd_ir::{Address, Memory, object::VertexShader};
 use ffxivk_frame::{
     Call, ObjectKind, Stage,
-    format::Shape,
+    format::{self, Shape},
     pairing::{self, Source},
     recording::Recording,
 };
@@ -26,9 +29,9 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: check <recording>\n       passes <recording>\n       replay <recording> [<directory for what differs>]\n       \
+const USAGE: &str = "usage: check <recording>\n       commands <recording>\n       passes <recording>\n       replay <recording> [<directory for what differs>]\n       \
                      reference <recording> <directory>\n       \
-                     vulkan <recording> <reference> <libffxivk_dxbc.so> [real-gpu] [chained] [like-dxvk] [passes=<first>..<end>] [draws=<first>..<end>]";
+                     vulkan <recording> <reference> <libffxivk_dxbc.so> [real-gpu] [chained | at-once] [like-dxvk] [fast-link] [bench=<times>] [passes=<first>..<end>] [draws=<first>..<end>]";
 
 fn main() -> Result<()> {
     let arguments: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
@@ -48,6 +51,7 @@ fn main() -> Result<()> {
     let recording = Recording::load(directory)?;
     match mode.to_str() {
         Some("check") => check(&recording),
+        Some("commands") => commands::run(&recording),
         Some("passes") => {
             passes(&recording);
             Ok(())
@@ -159,9 +163,8 @@ fn check(recording: &Recording) -> Result<()> {
         .filter(|(_, shader)| shader.stage == Stage::Vertex);
     let (mut same, mut different) = (0, 0);
     for (_, shader) in vertex_shaders {
-        let object = ffxivk_cmd_ir::Address(shader.engine_object);
         let kept = recording
-            .value::<ffxivk_cmd_ir::object::VertexShader>(object)
+            .value::<VertexShader>(Address(shader.engine_object))
             .and_then(|found| recording.bytes(found.code, found.shader.code_size as usize));
         // The engine keeps the 8 bytes before the container, too.
         if kept.is_some_and(|kept| kept.ends_with(&shader.dxbc) || shader.dxbc.starts_with(kept)) {
@@ -181,7 +184,7 @@ fn passes(recording: &Recording) {
         .objects
         .iter()
         .filter_map(|object| {
-            let text = match Shape::of(object.kind, &object.description)? {
+            let text = match format::shape(object.kind, &object.description)? {
                 Shape::Buffer { bytes } => format!("{:#x} buffer {bytes}", object.address),
                 Shape::Texture {
                     size: [width, height, depth],

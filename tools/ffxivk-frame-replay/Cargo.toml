@@ -12,13 +12,16 @@ ffxivk-frame = { path = "../../crates/ffxivk-frame" }
 
 [target.'cfg(not(windows))'.dependencies]
 ash = { package = "lye", version = "0.1" }
+ffxivk-backend = { path = "../../crates/ffxivk-backend" }
 ffxivk-gpu = { path = "../../crates/ffxivk-gpu" }
 ffxivk-shaders = { path = "../../crates/ffxivk-shaders" }
 half = "2"
+libc = "0.2"
+rustc-hash = "2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
-features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging"]
+features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_UI_WindowsAndMessaging"]
 
 [lints]
 workspace = true

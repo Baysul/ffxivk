@@ -5,15 +5,15 @@ use bytemuck::AnyBitPattern;
 use ffxivk_cmd_ir::{
     Address, CommandEntry, CommandType,
     command::{
-        Clear, CopySubresourceRegion, CopyTexture, Dispatch, DispatchIndirect, Draw, DrawIndexed,
-        ExecuteSubCommandList, LIST_COUNT, Query, SetTarget,
+        Clear, CopyResource, CopySubresourceRegion, CopyTexture, Dispatch, DispatchIndirect, Draw,
+        DrawIndexed, ExecuteSubCommandList, LIST_COUNT, Query, Rectangle, SetTarget,
     },
     device,
     object::{
         BUFFER_VTABLE, CONSTANT_POOL, CONSTANT_POOL_SIZE, ConstantBinding, HELPER_BUFFERS,
         HELPER_DECLARATIONS, HELPER_PIXEL_SHADERS, HELPER_VERTEX_SHADERS, IMMEDIATE_CONTEXT_SIZE,
-        MOST_REGISTERS, OBJECT_SIZE, Shader, ShaderParameter, Texture, VertexDeclaration,
-        VertexElement, VertexShader,
+        MOST_REGISTERS, OBJECT_SIZE, Shader, ShaderParameter, SwapChain, Texture,
+        VertexDeclaration, VertexElement, VertexShader,
     },
     state::{DrawState, GeometryStage, ResourceBinding, TessellationStage, VertexStream},
 };
@@ -68,6 +68,12 @@ impl<'a, W: Write> Snapshot<'a, W> {
             IMMEDIATE_CONTEXT_SIZE,
             "the immediate context",
         );
+        if let Some(swap_chain) = memory::read_word(engine_device.0 + device::SWAP_CHAIN as u64)
+            && let Some(swap_chain) =
+                snapshot.object::<SwapChain>(Address(swap_chain), "the swap chain")
+        {
+            snapshot.texture(swap_chain.back_buffer);
+        }
         if let Some(pool) = memory::read_word(immediate_context.0 + CONSTANT_POOL as u64) {
             snapshot.bytes(Address(pool), CONSTANT_POOL_SIZE, "the constant pool");
             snapshot.buffer_vtable =
@@ -237,12 +243,24 @@ impl<'a, W: Write> Snapshot<'a, W> {
                 if let Some(copy) = self.value::<CopySubresourceRegion>(command, WHAT) {
                     self.texture(copy.destination);
                     self.texture(copy.source);
+                    self.texture(copy.depth);
+                    self.bytes(copy.source_region, size_of::<Rectangle>(), "a region");
+                    let stencil = command.offset(CopySubresourceRegion::STENCIL_STATE);
+                    self.bytes(stencil, size_of::<u64>(), "a stencil state");
                 }
             }
             Some(CommandType::CopyTexture) => {
                 if let Some(copy) = self.value::<CopyTexture>(command, WHAT) {
                     self.texture(copy.destination);
                     self.texture(copy.source);
+                    for region in [copy.destination_region, copy.source_region] {
+                        self.bytes(region, size_of::<Rectangle>(), "a region");
+                    }
+                }
+            }
+            Some(CommandType::CopyResource) => {
+                if let Some(copy) = self.value::<CopyResource>(command, WHAT) {
+                    self.texture(copy.texture);
                 }
             }
             Some(CommandType::Query) => {

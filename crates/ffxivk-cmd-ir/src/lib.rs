@@ -4,11 +4,18 @@
 //! plain addresses, so the same types describe live memory and a recorded frame.
 
 pub mod command;
+pub mod context;
+pub mod description;
 pub mod device;
+pub mod input;
+pub mod memory;
 pub mod object;
+pub mod queue;
+pub mod shape;
 pub mod state;
 
 pub use command::{CommandEntry, CommandType};
+pub use memory::{Memory, Missing};
 
 /// An address in the game process.
 #[repr(transparent)]
@@ -18,6 +25,17 @@ pub struct Address(pub u64);
 impl Address {
     pub const fn is_null(self) -> bool {
         self.0 == 0
+    }
+
+    /// Null stays null, so that a field of an object that is not there is not there either.
+    pub const fn offset(self, bytes: usize) -> Self {
+        if self.is_null() {
+            return self;
+        }
+        match self.0.checked_add(bytes as u64) {
+            Some(address) => Self(address),
+            None => Self(0),
+        }
     }
 }
 

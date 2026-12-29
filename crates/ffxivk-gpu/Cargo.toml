@@ -10,6 +10,7 @@ publish.workspace = true
 # The rewrite of `ash`, which has the descriptor heap and generated commands. Same name, so that going back stays easy.
 ash = { package = "lye", version = "0.1" }
 ffxivk-shaders = { path = "../ffxivk-shaders" }
+offset-allocator = "0.2"
 
 [lints]
 workspace = true

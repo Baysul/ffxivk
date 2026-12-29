@@ -7,11 +7,12 @@ use crate::{
     recording::Recording,
 };
 use ffxivk_cmd_ir::{
-    Address, CommandType,
+    Address, CommandType, Memory,
     command::{Dispatch, DispatchIndirect, Draw, DrawIndexed},
+    input::{self, InputElement},
     object::{
-        HELPER_DECLARATIONS, HELPER_VERTEX_SHADERS, MISSING_INPUT_FORMAT, SEMANTICS, SHADER_OBJECT,
-        VertexDeclaration, VertexElement, VertexShader,
+        HELPER_DECLARATIONS, HELPER_VERTEX_SHADERS, SHADER_OBJECT, VertexDeclaration,
+        VertexElement, VertexShader,
     },
     state::{DrawState, VertexStream},
 };
@@ -27,16 +28,6 @@ pub enum Source {
     Unknown {
         expected: Option<Command>,
     },
-}
-
-/// One of `D3D11_INPUT_ELEMENT_DESC`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InputElement {
-    pub semantic: (&'static str, u32),
-    pub format: u32,
-    pub stream: u32,
-    pub offset: u32,
-    pub per_instance: bool,
 }
 
 /// What an `ID3D11InputLayout` was made from.
@@ -192,46 +183,17 @@ fn expected(recording: &Recording) -> Result<Vec<Expected>, Missing> {
 
 /// The input layout that the engine makes for a declaration and a vertex shader. Bit `n` of `per_instance` is about
 /// element `n`.
-fn input_layout(
+pub fn input_layout(
     recording: &Recording,
     declaration: Address,
     shader: Address,
     per_instance: u32,
 ) -> Result<InputLayout, Missing> {
-    let missing = Missing("a vertex declaration", declaration);
-    let declaration: VertexDeclaration = recording.value(declaration).ok_or(missing.clone())?;
+    let elements = input::elements(recording, declaration, shader, per_instance)?;
     let shader: VertexShader = recording.value(shader).ok_or(Missing("a shader", shader))?;
     let code = recording
         .bytes(shader.code, shader.shader.code_size as usize)
         .ok_or(Missing("a vertex shader's code", shader.code))?;
-    let listed = recording
-        .array::<VertexElement>(declaration.elements, declaration.element_count)
-        .ok_or(Missing("vertex elements", declaration.elements))?;
-    let mut elements = Vec::new();
-    let mut inputs = 0_u32;
-    for (index, element) in listed.iter().enumerate() {
-        inputs |= 1 << element.semantic;
-        elements.push(InputElement {
-            semantic: *SEMANTICS
-                .get(usize::from(element.semantic))
-                .ok_or(missing.clone())?,
-            format: element.dxgi_format().ok_or(missing.clone())?,
-            stream: element.stream.into(),
-            offset: element.offset.into(),
-            per_instance: per_instance >> index & 1 != 0,
-        });
-    }
-    for (number, semantic) in SEMANTICS.iter().enumerate().take(16) {
-        if shader.declared_inputs & !inputs & 1 << number != 0 {
-            elements.push(InputElement {
-                semantic: *semantic,
-                format: MISSING_INPUT_FORMAT,
-                stream: 0,
-                offset: 0,
-                per_instance: false,
-            });
-        }
-    }
     Ok(InputLayout {
         elements,
         code: code.to_vec(),
@@ -260,7 +222,8 @@ fn per_instance(recording: &Recording, state: &DrawState, instanced: bool) -> Re
     let mut flags = 0;
     for (index, element) in elements.iter().enumerate() {
         let stream = streams.get(usize::from(element.stream));
-        if read >> element.semantic & 1 != 0 && stream.is_some_and(VertexStream::layout_flag) {
+        if read >> element.semantic & 1 != 0 && stream.is_some_and(VertexStream::steps_per_instance)
+        {
             flags |= 1 << index;
         }
     }
@@ -327,7 +290,9 @@ pub fn pair(recording: &Recording) -> Result<Pairing, Missing> {
         let made = match source {
             Source::Command(command) => match draw_state(recording, command) {
                 Some(state) => {
-                    let instanced = command.kind == CommandType::DrawIndexedInstanced;
+                    // The engine goes by the count.
+                    let instanced =
+                        matches!(counts, Counts::Instanced([_, instances, ..]) if instances != 0);
                     let flags = per_instance(recording, &state, instanced)?;
                     input_layout(
                         recording,

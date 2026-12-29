@@ -15,6 +15,7 @@ bytemuck = "1"
 ffxivk-cmd-ir = { path = "../../crates/ffxivk-cmd-ir" }
 
 [target.'cfg(windows)'.dependencies]
+ffxivk-core = { path = "../../crates/ffxivk-core" }
 ffxivk-frame = { path = "../../crates/ffxivk-frame" }
 
 [target.'cfg(windows)'.dependencies.windows]

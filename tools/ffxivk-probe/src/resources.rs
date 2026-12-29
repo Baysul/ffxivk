@@ -1,7 +1,9 @@
 //! Describes the D3D11 objects of a recorded frame, and saves what its buffers and textures hold.
 
 use ffxivk_frame::{
-    Contents, Moment, Object, ObjectKind, Part, Record, Writer, call::Region, format::Shape,
+    Contents, Moment, Object, ObjectKind, Part, Record, Writer,
+    call::Region,
+    format::{self, Shape},
 };
 use std::{collections::HashMap, error::Error, ffi::c_void, io::Write};
 use windows::{
@@ -219,7 +221,7 @@ impl Resources {
                 ),
                 other => return Err(format!("resource dimension {}", other.0).into()),
             };
-            let shape = Shape::of(kind, &description);
+            let shape = format::shape(kind, &description);
             writer.write(
                 &Record::Object(Object {
                     address,

@@ -34,6 +34,9 @@ pub enum Record {
     Call(Call),
     /// Always the last record of a complete recording.
     End(End),
+    /// Which of the engine's [buffered](ffxivk_cmd_ir::object::BUFFERED) objects belong to this frame. Older recordings do
+    /// not have it.
+    BufferedFrame(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

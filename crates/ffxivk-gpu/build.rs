@@ -2,7 +2,13 @@
 
 use std::{env, path::Path, process::Command};
 
-const SHADERS: [&str; 2] = ["depth_copy.vert", "depth_copy.frag"];
+const SHADERS: [&str; 5] = [
+    "depth_copy.vert",
+    "depth_copy.frag",
+    "group_counts.comp",
+    "to_linear.comp",
+    "from_linear.comp",
+];
 
 fn main() {
     let out = env::var("OUT_DIR").expect("cargo sets it");

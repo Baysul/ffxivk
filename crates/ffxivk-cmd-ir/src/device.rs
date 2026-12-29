@@ -6,6 +6,8 @@ use crate::{
 };
 
 pub const SIZE: usize = 0xE0AC8;
+/// Pointer to the [`SwapChain`](crate::object::SwapChain).
+pub const SWAP_CHAIN: usize = 0x70;
 /// `u32`: the threshold for [`drops`]. Zero when nothing is dropped.
 pub const SKIP_BELOW_KEY: usize = 0x80;
 /// `[[*CommandEntry; LIST_COUNT]; 2]`

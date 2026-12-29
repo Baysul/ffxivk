@@ -335,7 +335,7 @@ impl Frame<'_> {
                         scene.pipelines[bound as usize].handle,
                     );
                 }
-                gpu.heaps.cmd_push_data(commands, &data[..words]);
+                gpu.heaps.cmd_push_data(commands, 0, &data[..words]);
                 gpu.device.cmd_bind_vertex_buffers2(
                     commands,
                     0,

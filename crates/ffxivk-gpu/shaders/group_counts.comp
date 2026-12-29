@@ -1,0 +1,25 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Copies the group counts of a dispatch, or zeros if there are more than there should be.
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Asked { uint counts[3]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Allowed { uint counts[3]; };
+
+layout(push_constant) uniform Words {
+    Asked asked;
+    Allowed allowed;
+    uint most;
+    uint most_in_all;
+};
+
+void main() {
+    uvec3 counts = uvec3(asked.counts[0], asked.counts[1], asked.counts[2]);
+    // `most` is less than 2^16, so the product of two counts that pass the first test fits into 32 bits.
+    bool fits = all(lessThanEqual(counts, uvec3(most)))
+        && (counts.z == 0 || counts.x * counts.y <= most_in_all / counts.z);
+    for (int axis = 0; axis < 3; axis++) {
+        allowed.counts[axis] = fits ? counts[axis] : 0;
+    }
+}

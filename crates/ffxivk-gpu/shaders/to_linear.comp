@@ -1,0 +1,23 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// The game keeps its picture as the root of light until tone mapping. This makes light of it.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// `binding::RESOURCES` and `binding::UNORDERED_ACCESS`.
+layout(set = 0, binding = 32) uniform texture2D roots;
+layout(set = 0, binding = 192, rgba16f) uniform writeonly image2D light;
+
+// A little less than what 16 bits hold.
+const float MOST = 65000.0;
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, imageSize(light)))) {
+        return;
+    }
+    vec3 root = texelFetch(roots, at, 0).rgb;
+    // Nothing else than numbers above zero counts as light.
+    root = mix(vec3(0.0), root, greaterThan(root, vec3(0.0)));
+    imageStore(light, at, vec4(min(root * root, MOST), 1.0));
+}

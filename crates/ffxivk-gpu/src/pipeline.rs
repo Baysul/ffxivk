@@ -3,6 +3,9 @@
 //! Constant buffers could also go in by address, which saves a load. But then nothing checks what a shader reads. One
 //! shader of the game reads in front of its buffer, where D3D11 promises zeros. By address, such a read can reach memory
 //! that is not there, and the kernel resets the GPU.
+//!
+//! A graphics pipeline is linked from four libraries. The two with shaders take long to make, and can be made as soon as
+//! the game loads a shader. The rest depends on how the game draws, and is made in no time.
 
 use crate::{
     descriptor_heap::{self, Mapping},
@@ -11,11 +14,15 @@ use crate::{
 use ash::{TaggedStructure as _, vk};
 use ffxivk_shaders::{
     binding,
-    spirv::{Descriptor, Image, Interface},
+    spirv::{self, Image, Interface},
 };
 
 /// 32-bit words of push data on RADV.
 pub const PUSH_WORDS: usize = 64;
+/// Where the words of a pixel shader start. Those before are for the stages before it. It has to be the same for every
+/// pipeline, because the libraries do not know each other. In the 30,970 shaders of the game that draw or compute, the
+/// most is 14 words for a vertex shader and 46 for a pixel shader.
+pub const PIXEL_WORDS: usize = 16;
 /// D3D11's limit.
 pub const TARGETS: usize = 8;
 
@@ -39,138 +46,127 @@ impl Register {
     }
 }
 
-/// What goes to one place in the push data.
+/// A descriptor that a shader reads. Its number goes to the push data: the first slot to the first word of the shader, and
+/// so on.
 #[derive(Debug, Clone, Copy)]
 pub struct Slot {
-    /// The descriptor set, which says which stage reads it; see [`Shader::set`].
-    pub set: u32,
     pub register: Register,
     pub kind: vk::DescriptorType,
     /// For images: what the shader expects.
     pub image: Option<Image>,
-    pub word: usize,
-}
-
-/// Where a pipeline expects what in the push data.
-#[derive(Clone, Default)]
-pub struct Layout {
-    pub slots: Vec<Slot>,
-    pub words: usize,
-    mappings: Vec<Mapping>,
+    set: u32,
+    binding: u32,
 }
 
 pub struct Shader {
     pub stage: vk::ShaderStageFlagBits,
-    /// The descriptor set that it was compiled for. Stages of the same pipeline need different ones.
-    pub set: u32,
     pub code: Vec<u32>,
     pub interface: Interface,
+    pub slots: Vec<Slot>,
 }
 
-/// State that is compiled into a pipeline. All else is dynamic; see [`dynamic_state`].
-pub struct Graphics<'a> {
-    pub shaders: &'a [&'a Shader],
-    pub bindings: &'a [vk::VertexInputBindingDescription],
-    pub attributes: &'a [vk::VertexInputAttributeDescription],
-    pub topology: vk::PrimitiveTopology,
-    /// Zero without tessellation.
-    pub patch_control_points: u32,
-    pub depth_clip: bool,
-    /// One for each target, with the target's format.
-    pub blend: &'a [vk::PipelineColorBlendAttachmentState],
-    pub colors: &'a [vk::Format],
-    pub depth: vk::Format,
-    pub stencil: vk::Format,
-}
+impl Shader {
+    /// The same as [`Self::new`], for SPIR-V as a file has it.
+    pub fn from_bytes(stage: vk::ShaderStageFlagBits, code: &[u8]) -> Result<Self> {
+        let (words, _) = code.as_chunks();
+        let code = words.iter().map(|word| u32::from_le_bytes(*word));
+        Self::new(stage, code.collect())
+    }
 
-const DYNAMIC_STATE: [vk::DynamicState; 15] = [
-    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
-    vk::DynamicState::VIEWPORT,
-    vk::DynamicState::SCISSOR,
-    vk::DynamicState::CULL_MODE,
-    vk::DynamicState::FRONT_FACE,
-    vk::DynamicState::DEPTH_TEST_ENABLE,
-    vk::DynamicState::DEPTH_WRITE_ENABLE,
-    vk::DynamicState::DEPTH_COMPARE_OP,
-    vk::DynamicState::DEPTH_BIAS_ENABLE,
-    vk::DynamicState::DEPTH_BIAS,
-    vk::DynamicState::STENCIL_TEST_ENABLE,
-    vk::DynamicState::STENCIL_OP,
-    vk::DynamicState::STENCIL_COMPARE_MASK,
-    vk::DynamicState::STENCIL_WRITE_MASK,
-    vk::DynamicState::STENCIL_REFERENCE,
-];
-
-/// What has to be set before a draw. A pipeline that reads no vertex buffers does not wait for their strides.
-pub const fn dynamic_state(has_bindings: bool) -> &'static [vk::DynamicState] {
-    if has_bindings {
-        &DYNAMIC_STATE
-    } else {
-        DYNAMIC_STATE.split_at(1).1
+    /// `code` is SPIR-V whose descriptors have the bindings of [`binding`].
+    pub fn new(stage: vk::ShaderStageFlagBits, code: Vec<u32>) -> Result<Self> {
+        let interface = spirv::reflect(&code)?;
+        let slots = interface
+            .descriptors
+            .iter()
+            .map(|descriptor| Slot {
+                register: Register::of(descriptor.binding),
+                kind: descriptor.kind,
+                image: descriptor.image,
+                set: descriptor.set,
+                binding: descriptor.binding,
+            })
+            .collect();
+        Ok(Self {
+            stage,
+            code,
+            interface,
+            slots,
+        })
     }
 }
 
-impl Layout {
-    /// Gives every register that the shaders read a word of push data. `strides` are those of the heaps.
-    pub fn new(shaders: &[&Shader], strides: [u32; 2]) -> Result<Self> {
-        let mut layout = Self::default();
-        for shader in shaders {
-            for descriptor in &shader.interface.descriptors {
-                layout.add(descriptor, strides);
-            }
-        }
-        if layout.words > PUSH_WORDS {
-            return Err(format!("{} words of push data", layout.words).into());
-        }
-        Ok(layout)
-    }
+/// A shader with the place of its words in the push data.
+#[derive(Clone, Copy)]
+pub struct Placed<'a> {
+    pub shader: &'a Shader,
+    pub first_word: usize,
+}
 
-    fn add(&mut self, descriptor: &Descriptor, strides: [u32; 2]) {
-        let (set, number, word) = (descriptor.set, descriptor.binding, self.words);
-        let register = Register::of(number);
-        let stride = strides[usize::from(matches!(register, Register::Sampler(_)))];
-        self.mappings.push(descriptor_heap::push_index(
-            set,
-            number,
-            word as u32 * 4,
-            stride,
-        ));
-        self.slots.push(Slot {
-            set,
-            register,
-            kind: descriptor.kind,
-            image: descriptor.image,
-            word,
-        });
-        self.words += 1;
+impl Placed<'_> {
+    /// `strides` are those of the heaps.
+    fn mappings(&self, strides: [u32; 2]) -> Result<Vec<Mapping>> {
+        let end = self.first_word + self.shader.slots.len();
+        let limit = if self.shader.stage == vk::ShaderStageFlagBits::FRAGMENT
+            || self.shader.stage == vk::ShaderStageFlagBits::COMPUTE
+        {
+            PUSH_WORDS
+        } else {
+            PIXEL_WORDS
+        };
+        if end > limit {
+            return Err(format!(
+                "{:?} shader needs push data up to word {end}",
+                self.shader.stage
+            )
+            .into());
+        }
+        let slots = self.shader.slots.iter().zip(self.first_word..);
+        Ok(slots
+            .map(|(slot, word)| {
+                let is_sampler = matches!(slot.register, Register::Sampler(_));
+                descriptor_heap::push_index(
+                    slot.set,
+                    slot.binding,
+                    word as u32 * 4,
+                    strides[usize::from(is_sampler)],
+                )
+            })
+            .collect())
     }
 }
 
 /// Calls `create` with the shader stages, and destroys the modules after.
 fn with_stages(
     gpu: &Gpu,
-    shaders: &[&Shader],
-    mappings: &[Mapping],
+    shaders: &[Placed<'_>],
+    strides: [u32; 2],
     create: impl FnOnce(&[vk::PipelineShaderStageCreateInfo<'_>]) -> Result<vk::Pipeline>,
 ) -> Result<vk::Pipeline> {
+    let mappings: Vec<_> = shaders
+        .iter()
+        .map(|placed| placed.mappings(strides))
+        .collect::<Result<_>>()?;
     let mut modules = Vec::new();
     let made = (|| {
-        for shader in shaders {
-            let info = vk::ShaderModuleCreateInfo::default().code(&shader.code);
+        for placed in shaders {
+            let info = vk::ShaderModuleCreateInfo::default().code(&placed.shader.code);
             // SAFETY: the code comes from the compiler.
             modules.push(unsafe { gpu.device().create_shader_module(&info, None) }?);
         }
-        let mut infos: Vec<_> = shaders
+        let mut infos: Vec<_> = mappings
             .iter()
-            .map(|_| vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(mappings))
+            .map(|mappings| {
+                vk::ShaderDescriptorSetAndBindingMappingInfoEXT::default().mappings(mappings)
+            })
             .collect();
         let stages: Vec<_> = shaders
             .iter()
             .zip(&modules)
             .zip(&mut infos)
-            .map(|((shader, module), info)| {
+            .map(|((placed, module), info)| {
                 vk::PipelineShaderStageCreateInfo::default()
-                    .stage(shader.stage)
+                    .stage(placed.shader.stage)
                     .module(*module)
                     .name(c"main")
                     .push(info)
@@ -185,73 +181,220 @@ fn with_stages(
     made
 }
 
-/// `layout` was made for the same shaders.
-pub fn graphics(gpu: &Gpu, layout: &Layout, state: &Graphics<'_>) -> Result<vk::Pipeline> {
+/// Makes one of the four libraries. `info` has what belongs to it.
+fn library(
+    gpu: &Gpu,
+    part: vk::GraphicsPipelineLibraryFlagsEXT,
+    info: vk::GraphicsPipelineCreateInfo<'_>,
+) -> Result<vk::Pipeline> {
+    let mut part = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
+    let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(
+        vk::PipelineCreateFlags2::LIBRARY_KHR
+            | vk::PipelineCreateFlags2::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT
+            | vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT,
+    );
+    create(gpu, info.push(&mut part).push(&mut flags))
+}
+
+fn create(gpu: &Gpu, info: vk::GraphicsPipelineCreateInfo<'_>) -> Result<vk::Pipeline> {
+    // SAFETY: every structure is alive.
+    let made = unsafe {
+        gpu.device()
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+    };
+    Ok(made.map_err(|(_, error)| error)?[0])
+}
+
+/// How a pipeline takes in vertices.
+pub fn vertex_input(
+    gpu: &Gpu,
+    bindings: &[vk::VertexInputBindingDescription],
+    attributes: &[vk::VertexInputAttributeDescription],
+    topology: vk::PrimitiveTopology,
+) -> Result<vk::Pipeline> {
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(state.bindings)
-        .vertex_attribute_descriptions(state.attributes);
+        .vertex_binding_descriptions(bindings)
+        .vertex_attribute_descriptions(attributes);
     let is_strip = matches!(
-        state.topology,
-        vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::LINE_STRIP
+        topology,
+        vk::PrimitiveTopology::TRIANGLE_STRIP
+            | vk::PrimitiveTopology::LINE_STRIP
+            | vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY
+            | vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY
     );
     // D3D11 always restarts strips at the highest index.
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(state.topology)
+        .topology(topology)
         .primitive_restart_enable(is_strip);
+    // A pipeline that reads no vertex buffers would wait for their strides.
+    let states = [vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE];
+    let states = if bindings.is_empty() {
+        &[][..]
+    } else {
+        &states
+    };
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(states);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .dynamic_state(&dynamic);
+    library(
+        gpu,
+        vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE,
+        info,
+    )
+}
+
+/// How triangles are made and drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Triangles {
+    /// Zero without tessellation.
+    pub patch_control_points: u32,
+    pub depth_clip: bool,
+    /// Filled, or only their edges.
+    pub mode: vk::PolygonMode,
+}
+
+/// The shaders from vertices to triangles.
+pub fn geometry(
+    gpu: &Gpu,
+    shaders: &[Placed<'_>],
+    strides: [u32; 2],
+    triangles: Triangles,
+) -> Result<vk::Pipeline> {
+    let Triangles {
+        patch_control_points,
+        depth_clip,
+        mode,
+    } = triangles;
     let tessellation = vk::PipelineTessellationStateCreateInfo::default()
-        .patch_control_points(state.patch_control_points);
+        .patch_control_points(patch_control_points);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
     // D3D11 clips and then still clamps, because a depth bias can leave the viewport's range.
     let mut clip = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
-        .depth_clip_enable(state.depth_clip);
+        .depth_clip_enable(depth_clip);
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .depth_clamp_enable(true)
+        .polygon_mode(mode)
         .line_width(1.0)
         .push(&mut clip);
-    let samples = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
-    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(state.blend);
-    let dynamic = vk::PipelineDynamicStateCreateInfo::default()
-        .dynamic_states(dynamic_state(!state.bindings.is_empty()));
-    let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(state.colors)
-        .depth_attachment_format(state.depth)
-        .stencil_attachment_format(state.stencil);
-    let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
-        .flags(vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT);
-    with_stages(gpu, state.shaders, &layout.mappings, |stages| {
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+        vk::DynamicState::DEPTH_BIAS_ENABLE,
+        vk::DynamicState::DEPTH_BIAS,
+    ]);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default();
+    with_stages(gpu, shaders, strides, |stages| {
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&assembly)
             .viewport_state(&viewport)
             .rasterization_state(&raster)
-            .multisample_state(&samples)
-            .depth_stencil_state(&depth)
-            .color_blend_state(&blend)
             .dynamic_state(&dynamic)
-            .push(&mut rendering)
-            .push(&mut flags);
-        if state.patch_control_points != 0 {
+            .push(&mut rendering);
+        if patch_control_points != 0 {
             info = info.tessellation_state(&tessellation);
         }
-        // SAFETY: every structure is alive.
-        let made = unsafe {
-            gpu.device()
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-        };
-        Ok(made.map_err(|(_, error)| error)?[0])
+        library(
+            gpu,
+            vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS,
+            info,
+        )
     })
 }
 
-/// `layout` was made for the same shader.
-pub fn compute(gpu: &Gpu, layout: &Layout, shader: &Shader) -> Result<vk::Pipeline> {
+/// The pixel shader, if there is one.
+pub fn fragment(gpu: &Gpu, shader: Option<&Shader>, strides: [u32; 2]) -> Result<vk::Pipeline> {
+    let placed = shader.map(|shader| Placed {
+        shader,
+        first_word: PIXEL_WORDS,
+    });
+    let samples = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
+        vk::DynamicState::DEPTH_TEST_ENABLE,
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::DEPTH_COMPARE_OP,
+        vk::DynamicState::STENCIL_TEST_ENABLE,
+        vk::DynamicState::STENCIL_OP,
+        vk::DynamicState::STENCIL_COMPARE_MASK,
+        vk::DynamicState::STENCIL_WRITE_MASK,
+        vk::DynamicState::STENCIL_REFERENCE,
+    ]);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default();
+    with_stages(gpu, placed.as_slice(), strides, |stages| {
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(stages)
+            .multisample_state(&samples)
+            .depth_stencil_state(&depth)
+            .dynamic_state(&dynamic)
+            .push(&mut rendering);
+        library(
+            gpu,
+            vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER,
+            info,
+        )
+    })
+}
+
+/// What happens to the results. `blend` has one state for each target, and `colors` the formats. The blend constants are
+/// dynamic.
+pub fn output(
+    gpu: &Gpu,
+    blend: &[vk::PipelineColorBlendAttachmentState],
+    colors: &[vk::Format],
+    depth: vk::Format,
+    stencil: vk::Format,
+) -> Result<vk::Pipeline> {
+    let samples = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlagBits::TYPE_1);
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(blend);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(colors)
+        .depth_attachment_format(depth)
+        .stencil_attachment_format(stencil);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&[vk::DynamicState::BLEND_CONSTANTS]);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .multisample_state(&samples)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .push(&mut rendering);
+    library(
+        gpu,
+        vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE,
+        info,
+    )
+}
+
+/// Makes a pipeline from its four libraries. With `optimizes`, the driver compiles the shaders again as a whole. That
+/// takes as long as making the libraries, and the result draws faster.
+pub fn link(gpu: &Gpu, libraries: &[vk::Pipeline; 4], optimizes: bool) -> Result<vk::Pipeline> {
+    let mut parts = vk::PipelineLibraryCreateInfoKHR::default().libraries(libraries);
+    let mut flags = vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT;
+    if optimizes {
+        flags |= vk::PipelineCreateFlags2::LINK_TIME_OPTIMIZATION_EXT;
+    }
+    let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(flags);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .push(&mut parts)
+        .push(&mut flags);
+    create(gpu, info)
+}
+
+pub fn compute(gpu: &Gpu, shader: &Shader, strides: [u32; 2]) -> Result<vk::Pipeline> {
     let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
         .flags(vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT);
-    with_stages(gpu, &[shader], &layout.mappings, |stages| {
+    let placed = Placed {
+        shader,
+        first_word: 0,
+    };
+    with_stages(gpu, &[placed], strides, |stages| {
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stages[0])
             .push(&mut flags);

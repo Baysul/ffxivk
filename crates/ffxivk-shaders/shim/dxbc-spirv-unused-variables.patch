@@ -1,0 +1,18 @@
+--- a/ir/passes/ir_pass_remove_unused.cpp
++++ b/ir/passes/ir_pass_remove_unused.cpp
+@@ -37,8 +37,14 @@
+        * written, because those writes have no observable effect. */
+       case OpCode::eDclLds:
+       case OpCode::eDclScratch: {
+-        if (canRemoveVariable(op))
++        if (canRemoveVariable(op)) {
+           m_builder.getUses(op.getDef(), ops);
++
++          /* If an earlier pass already removed all accesses,
++           * there is no op left that takes the variable with it. */
++          if (!m_builder.getUseCount(op.getDef()))
++            ops.push_back(op.getDef());
++        }
+       } break;
+ 
+       /* Skip control flow since we cannot optimize it away, but it

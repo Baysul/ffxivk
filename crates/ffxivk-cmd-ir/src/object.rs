@@ -25,8 +25,9 @@ pub struct Shader {
     pub unordered: Address,
     pub constant_count: u32,
     pub resource_count: u32,
-    /// How many of the resources, at the end of the list, have no sampler. When this is zero, all have one.
-    pub unsampled_count: u32,
+    /// When this is zero, each of the resources is a texture or buffer together with its sampler. Otherwise the list has
+    /// samplers first, and then this many textures and buffers.
+    pub separate_count: u32,
     pub unordered_count: u32,
     /// Bit per resource slot in use.
     pub resource_slots: u32,
@@ -38,7 +39,7 @@ pub struct Shader {
 
 layout!(Shader, size 0x60, {
     constants @ 0x28, resources @ 0x30, unordered @ 0x38, constant_count @ 0x40, resource_count @ 0x44,
-    unsampled_count @ 0x48, unordered_count @ 0x4C, resource_slots @ 0x50, code_size @ 0x58,
+    separate_count @ 0x48, unordered_count @ 0x4C, resource_slots @ 0x50, code_size @ 0x58,
 });
 
 /// Where a shader has its D3D11 object, unless it is a [`VertexShader`].
@@ -94,6 +95,10 @@ pub const CONSTANT_POOL: usize = 0x17C0;
 pub const BUFFER_VTABLE: usize = 0x10;
 pub const CONSTANT_POOL_SIZE: usize = 0x1300;
 pub const IMMEDIATE_CONTEXT_SIZE: usize = 0x1858;
+/// In the immediate context: a byte that says whether the last depth target was one that the engine reverses depth for.
+pub const REVERSES_DEPTH: usize = 0x17B2;
+/// The most elements that a [`VertexDeclaration`] can have: D3D11 has no more.
+pub const MOST_ELEMENTS: u32 = 32;
 
 /// In the immediate context: what the engine draws with when a command needs a draw of its own. The first group clears
 /// with one triangle, the second copies.
@@ -119,29 +124,42 @@ layout!(VertexBuffer, size 0x60, { buffers @ 0x40, pending @ 0x58 });
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct IndexBuffer {
     pub _unknown_00: [u32; 15],
-    /// 2 for 16-bit indices, otherwise they have 32 bits.
-    pub index_size: u32,
+    /// [`Self::WIDE`] for indices of 32 bits, otherwise they have 16.
+    pub kind: u32,
     pub _unknown_40: u64,
     pub buffers: [Address; BUFFERED],
     pub pending: Address,
 }
 
-layout!(IndexBuffer, size 0x68, { index_size @ 0x3C, buffers @ 0x48, pending @ 0x60 });
-
-/// The buffer of a [`ResourceBinding`](crate::state::ResourceBinding), and of indirect arguments.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ShaderBuffer {
-    pub _unknown_00: [u64; 8],
-    pub buffers: [Address; BUFFERED],
-    pub resource_views: [Address; BUFFERED],
-    pub unordered_views: [Address; BUFFERED],
-    pub pending: Address,
+impl IndexBuffer {
+    /// In [`Self::kind`].
+    pub const WIDE: u32 = 2;
 }
 
-layout!(ShaderBuffer, size 0x90, {
-    buffers @ 0x40, resource_views @ 0x58, unordered_views @ 0x70, pending @ 0x88,
-});
+layout!(IndexBuffer, size 0x68, { kind @ 0x3C, buffers @ 0x48, pending @ 0x60 });
+
+/// The buffer of a [`ResourceBinding`](crate::state::ResourceBinding), and of indirect arguments. It has three arrays, one
+/// after the other, each with an item for every buffered frame. Where they start differs between versions of the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderBuffer {
+    /// The offset of the first array, with the `ID3D11Buffer`s.
+    pub buffers: usize,
+}
+
+impl ShaderBuffer {
+    /// In the version of the game that was recorded (2026.11.25). The Evercold benchmark has `0x48`.
+    pub const RECORDED: Self = Self { buffers: 0x40 };
+
+    /// The offset of the array with the views for reading.
+    pub const fn resource_views(self) -> usize {
+        self.buffers + BUFFERED * size_of::<Address>()
+    }
+
+    /// The offset of the array with the views for writing.
+    pub const fn unordered_views(self) -> usize {
+        self.resource_views() + BUFFERED * size_of::<Address>()
+    }
+}
 
 /// `Client::Graphics::Kernel::Texture`
 #[repr(C)]
@@ -152,7 +170,9 @@ pub struct Texture {
     pub height: u32,
     pub allocated_width: u32,
     pub allocated_height: u32,
-    pub _unknown_48: [u32; 2],
+    /// The part that the engine draws to and copies.
+    pub used_width: u32,
+    pub used_height: u32,
     pub depth: u32,
     pub mip_count: u8,
     pub _unknown_55: [u8; 3],
@@ -169,15 +189,30 @@ pub struct Texture {
     pub unordered_views: Address,
     /// `mip_count` × `layer_count` render target or depth stencil views, all layers of the first mip level first.
     pub target_views: Address,
-    pub _unknown_88: [u64; 3],
+    /// Null, or textures that the CPU can read.
+    pub readable: [Address; BUFFERED],
     /// Contents still to be uploaded, or null.
     pub pending: Address,
 }
 
 layout!(Texture, size 0xA8, {
-    width @ 0x38, depth @ 0x50, mip_count @ 0x54, format @ 0x58, flags @ 0x5C, layer_count @ 0x60, texture @ 0x68,
-    resource_view @ 0x70, unordered_views @ 0x78, target_views @ 0x80, pending @ 0xA0,
+    width @ 0x38, allocated_width @ 0x40, used_width @ 0x48, depth @ 0x50, mip_count @ 0x54, format @ 0x58, flags @ 0x5C, layer_count @ 0x60, texture @ 0x68,
+    resource_view @ 0x70, unordered_views @ 0x78, target_views @ 0x80, readable @ 0x88, pending @ 0xA0,
 });
+
+/// `Client::Graphics::Kernel::SwapChain`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SwapChain {
+    pub _unknown_00: [u64; 7],
+    pub width: u32,
+    pub height: u32,
+    pub _unknown_40: [u64; 3],
+    /// A [`Texture`].
+    pub back_buffer: Address,
+}
+
+layout!(SwapChain, size 0x60, { width @ 0x38, height @ 0x3C, back_buffer @ 0x58 });
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -210,6 +245,12 @@ pub struct VertexElement {
 
 layout!(VertexElement, size 0x04, { offset @ 0x01, format @ 0x02, semantic @ 0x03 });
 
+impl Texture {
+    /// In [`Self::flags`].
+    pub const RENDER_TARGET: u32 = 1 << 20;
+    pub const DEPTH_STENCIL: u32 = 1 << 21;
+}
+
 impl VertexElement {
     /// The `DXGI_FORMAT`, from the engine's table.
     pub const fn dxgi_format(self) -> Option<u32> {
@@ -231,6 +272,8 @@ impl VertexElement {
             0x42 => 36,
             0x44 => 12,
             0x4C => 31,
+            // Only since version 8.0 of the game.
+            0x54 => 3,
             _ => return None,
         })
     }

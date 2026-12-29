@@ -4,13 +4,14 @@
 
 use crate::{
     audit::GetCurrentThreadId,
-    methods,
+    memory, methods,
     queue::Snapshot,
     resources::Resources,
     state,
     thunks::{self, Arguments, CAPTURED},
 };
 use ffxivk_cmd_ir::Address;
+use ffxivk_core::{pe, targets};
 use ffxivk_frame::{Call, End, Info, Moment, ObjectKind, Record, Stage, Writer, call::Region};
 use std::{
     collections::BTreeMap,
@@ -78,6 +79,18 @@ static OTHER_THREADS: AtomicU64 = AtomicU64::new(0);
 /// The real `Map`.
 static MAP: AtomicUsize = AtomicUsize::new(0);
 
+fn buffered_frame(info: &Info) -> Result<u32> {
+    let base = std::ptr::with_exposed_provenance(info.module_base as usize);
+    // SAFETY: the plugin gives the address of the game's module, which stays.
+    let program = unsafe { pe::Snapshot::of_module(base) }?;
+    let at = info.module_base + u64::from(targets::BUFFERED_FRAME.find(program.text())?);
+    let mut frame = [0; 4];
+    if !memory::read(at, &mut frame) {
+        return Err("the number of the buffered frame could not be read".into());
+    }
+    Ok(u32::from_le_bytes(frame))
+}
+
 fn capture() -> MutexGuard<'static, Option<Capture>> {
     CAPTURE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -93,6 +106,7 @@ pub unsafe fn begin(directory: &Path, info: Info, d3d_context: *mut c_void) -> b
         let file = File::create_new(directory.join(ffxivk_frame::FILE_NAME))?;
         let mut writer = Writer::new(BufWriter::with_capacity(FILE_BUFFER, file))?;
         writer.write(&Record::Info(info.clone()), &[])?;
+        writer.write(&Record::BufferedFrame(buffered_frame(&info)?), &[])?;
         let snapshot = Snapshot::save(
             &mut writer,
             Address(info.device),

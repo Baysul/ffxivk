@@ -4,11 +4,16 @@ use crate::{
     Call, Contents, End, FILE_NAME, Info, Moment, Object, Part, Reader, Record,
     shaders::{self, Shader},
 };
-use bytemuck::AnyBitPattern;
-use ffxivk_cmd_ir::Address;
+use ffxivk_cmd_ir::{
+    Address, CommandType, Memory,
+    command::DrawIndexed,
+    object::{BUFFERED, IndexBuffer, VertexBuffer},
+    queue::Queue,
+    state::VertexStream,
+};
 use memmap2::Mmap;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io,
     ops::Range,
@@ -28,6 +33,7 @@ pub struct Recording {
     calls: Vec<(Call, Range<usize>)>,
     /// `None` when the recording was cut short.
     pub end: Option<End>,
+    buffered_frame: Option<u32>,
     /// By the address of the D3D11 object. Empty when the table of shaders is missing.
     pub shaders: HashMap<u64, Shader>,
 }
@@ -43,6 +49,7 @@ impl Recording {
         let mut contents = HashMap::new();
         let mut calls = Vec::new();
         let mut end = None;
+        let mut buffered_frame = None;
         for record in Reader::new(&file)? {
             let (record, data) = record?;
             let start = data.as_ptr().addr() - file.as_ptr().addr();
@@ -66,6 +73,7 @@ impl Recording {
                 }
                 Record::Call(call) => calls.push((call, range)),
                 Record::End(found) => end = Some(found),
+                Record::BufferedFrame(found) => buffered_frame = Some(found),
             }
         }
         Ok(Self {
@@ -76,6 +84,7 @@ impl Recording {
             contents,
             calls,
             end,
+            buffered_frame,
             shaders: if directory.join(shaders::TABLE).exists() {
                 shaders::load(directory)?
             } else {
@@ -83,6 +92,59 @@ impl Recording {
             },
             file,
         })
+    }
+
+    /// The commands that `ProcessCommands` got.
+    pub const fn queue(&self) -> Queue {
+        Queue {
+            device: Address(self.info.device),
+            entries: Address(self.info.entries),
+            entry_count: self.info.entry_count,
+        }
+    }
+
+    /// Which of the engine's buffers belong to this frame. Older recordings do not say, but their calls only refer to
+    /// those. `None` when that leaves more than one, or none.
+    pub fn buffered_frame(&self) -> Option<usize> {
+        if let Some(frame) = self.buffered_frame {
+            return Some(frame as usize);
+        }
+        let known: HashSet<u64> = self.objects.iter().map(|object| object.address).collect();
+        let mut found = [0_usize; BUFFERED];
+        let mut count = |buffers: Option<[Address; BUFFERED]>| {
+            for (count, buffer) in found.iter_mut().zip(buffers.into_iter().flatten()) {
+                *count += usize::from(known.contains(&buffer.0));
+            }
+        };
+        for command in crate::queue::commands(self).unwrap_or_default() {
+            if !matches!(
+                command.kind,
+                CommandType::DrawIndexed | CommandType::DrawIndexedInstanced
+            ) {
+                continue;
+            }
+            let Some(draw) = self.value::<DrawIndexed>(command.payload) else {
+                continue;
+            };
+            let indices = self.value::<IndexBuffer>(draw.state.index_buffer);
+            count(indices.map(|indices| indices.buffers));
+            let streams = self
+                .array::<VertexStream>(draw.state.vertex_streams, draw.state.vertex_stream_count);
+            for stream in streams.unwrap_or_default() {
+                let vertices = self.value::<VertexBuffer>(stream.buffer);
+                count(vertices.map(|vertices| vertices.buffers));
+            }
+        }
+        let most = found.iter().copied().max()?;
+        let mut best = (0..BUFFERED).filter(|frame| found[*frame] == most);
+        best.next().filter(|_| best.next().is_none())
+    }
+
+    /// All that was saved of the game's memory, by address. Regions may overlap.
+    pub fn regions(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.memory
+            .iter()
+            .map(|(address, range)| (*address, &self.file[range.clone()]))
     }
 
     /// The calls in order, each with its data.
@@ -105,9 +167,11 @@ impl Recording {
             })
             .collect()
     }
+}
 
-    /// What the game's memory held.
-    pub fn bytes(&self, address: Address, size: usize) -> Option<&[u8]> {
+/// What the game's memory held.
+impl Memory for Recording {
+    fn bytes(&self, address: Address, size: usize) -> Option<&[u8]> {
         let earliest = address.0.saturating_sub(self.longest);
         self.memory
             .range(earliest..=address.0)
@@ -116,24 +180,5 @@ impl Recording {
                 let from = (address.0 - start) as usize;
                 self.file[range.clone()].get(from..from.checked_add(size)?)
             })
-    }
-
-    pub fn value<T: AnyBitPattern>(&self, address: Address) -> Option<T> {
-        self.bytes(address, size_of::<T>())
-            .map(bytemuck::pod_read_unaligned)
-    }
-
-    /// `None` when any of the items is missing. A count of zero needs no address.
-    pub fn array<T: AnyBitPattern>(&self, address: Address, count: u32) -> Option<Vec<T>> {
-        if count == 0 {
-            return Some(Vec::new());
-        }
-        let bytes = self.bytes(address, count as usize * size_of::<T>())?;
-        Some(
-            bytes
-                .chunks_exact(size_of::<T>())
-                .map(bytemuck::pod_read_unaligned)
-                .collect(),
-        )
     }
 }

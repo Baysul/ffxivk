@@ -145,7 +145,7 @@ layout!(ScissorRect, size 0x14, { region @ 0x04 });
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct Clear {
     pub tag: i32,
-    /// Bit 0 clears color, bit 1 depth and bit 2 stencil.
+    /// [`Self::COLOR`] and the two after it.
     pub flags: u32,
     pub color: [f32; 4],
     pub depth: f32,
@@ -154,6 +154,12 @@ pub struct Clear {
     pub _pad_1e: [u8; 2],
     /// Null, or a [`Rectangle`].
     pub region: Address,
+}
+
+impl Clear {
+    pub const COLOR: u32 = 1;
+    pub const DEPTH: u32 = 2;
+    pub const STENCIL: u32 = 4;
 }
 
 layout!(Clear, size 0x28, {
@@ -236,54 +242,95 @@ pub struct DispatchIndirect {
 
 layout!(DispatchIndirect, size 0x38, { arguments @ 0x28, arguments_offset @ 0x30 });
 
+/// What the command is up to where the engine writes the constants for a copy with a shader.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct CopySubresourceRegion {
     pub tag: i32,
     pub _pad_04: u32,
     pub destination: Address,
-    /// Bit 31 forces the shader path. See [`Self::uses_shader`].
+    /// Bit 31 forces the shader path, and picks the other shader for it.
     pub destination_subresource: u32,
-    pub destination_x: u32,
-    pub destination_y: u32,
+    pub destination_x: i32,
+    pub destination_y: i32,
     pub _pad_1c: u32,
     pub source: Address,
     pub source_subresource: u32,
     pub _pad_2c: u32,
-    /// Non-zero when `source_box` applies.
-    pub has_source_box: u64,
-    /// Left, top, right, bottom.
-    pub source_box: [u32; 4],
-    /// Non-zero forces the shader path. Role unresolved.
-    pub shader_path_48: u64,
+    /// Null, or a [`Rectangle`]. The engine points it to [`Self::source_box`].
+    pub source_region: Address,
+    pub source_box: Rectangle,
+    /// Null, or a depth texture that the shader path tests the stencil of, which forces that path.
+    pub depth: Address,
 }
 
 impl CopySubresourceRegion {
+    /// After it: the stencil state that goes with [`Self::depth`].
+    pub const STENCIL_STATE: usize = 0x50;
+    /// In [`Self::destination_subresource`].
+    pub const OTHER_SHADER: u32 = 1 << 31;
+
     /// The engine also draws the copy with a shader when the two texture formats differ.
     pub const fn uses_shader(&self, formats_match: bool) -> bool {
-        !formats_match || self.destination_subresource >> 31 != 0 || self.shader_path_48 != 0
+        !formats_match
+            || self.destination_subresource & Self::OTHER_SHADER != 0
+            || !self.depth.is_null()
     }
 }
 
 layout!(CopySubresourceRegion, size 0x50, {
     destination @ 0x08, destination_subresource @ 0x10, destination_x @ 0x14, destination_y @ 0x18,
-    source @ 0x20, source_subresource @ 0x28, has_source_box @ 0x30, source_box @ 0x38,
-    shader_path_48 @ 0x48,
+    source @ 0x20, source_subresource @ 0x28, source_region @ 0x30, source_box @ 0x38, depth @ 0x48,
 });
 
-/// Copies with a shader. Most fields are not known yet.
+/// Draws one texture into another, scaled if the regions differ in size. Between two depth textures it copies depth, and
+/// into other textures only if they are render targets.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct CopyTexture {
     pub tag: i32,
     pub _pad_04: u32,
     pub destination: Address,
-    pub _unknown_10: [u64; 2],
+    /// The mip level in the lower bits. Bit 30 picks the other shader for colour, and bit 31 sets the stencil of every pixel
+    /// that a copy of depth covers to zero.
+    pub destination_level: u32,
+    pub _pad_14: u32,
+    /// Null for everything, or a [`Rectangle`].
+    pub destination_region: Address,
     pub source: Address,
-    pub _unknown_28: [u64; 10],
+    /// The mip level in the lower four bits. Bit 31 filters.
+    pub source_level: u32,
+    pub _pad_2c: u32,
+    /// Null for everything, or a [`Rectangle`].
+    pub source_region: Address,
+    pub _unknown_38: [u64; 8],
 }
 
-layout!(CopyTexture, size 0x78, { destination @ 0x08, source @ 0x20 });
+impl CopyTexture {
+    /// In [`Self::destination_level`].
+    pub const LEVEL: u32 = 0x3FFF_FFFF;
+    pub const OTHER_SHADER: u32 = 1 << 30;
+    pub const STENCIL: u32 = 1 << 31;
+    /// In [`Self::source_level`].
+    pub const FILTERS: u32 = 1 << 31;
+}
+
+layout!(CopyTexture, size 0x78, {
+    destination @ 0x08, destination_level @ 0x10, destination_region @ 0x18, source @ 0x20, source_level @ 0x28,
+    source_region @ 0x30,
+});
+
+/// Copies a whole texture to where the CPU can read it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct CopyResource {
+    pub tag: i32,
+    pub _pad_04: u32,
+    /// Has both: see [`Texture::readable`](crate::object::Texture::readable).
+    pub texture: Address,
+}
+
+layout!(CopyResource, size 0x10, { texture @ 0x08 });
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -292,9 +339,14 @@ pub struct Callback {
     pub _pad_04: u32,
     pub function: Address,
     pub argument: Address,
-    /// Bit 0 resets the device state before and after the call.
+    /// [`Self::RESETS`]
     pub flags: u32,
     pub _pad_1c: u32,
+}
+
+impl Callback {
+    /// Resets the state of the device before and after the call.
+    pub const RESETS: u32 = 1;
 }
 
 layout!(Callback, size 0x20, { function @ 0x08, argument @ 0x10, flags @ 0x18 });

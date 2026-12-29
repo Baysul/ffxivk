@@ -1,0 +1,17 @@
+[package]
+name = "ffxivk-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = { package = "lye", version = "0.1" }
+ffxivk-cmd-ir = { path = "../ffxivk-cmd-ir" }
+ffxivk-gpu = { path = "../ffxivk-gpu" }
+ffxivk-shaders = { path = "../ffxivk-shaders" }
+rustc-hash = "2"
+
+[lints]
+workspace = true

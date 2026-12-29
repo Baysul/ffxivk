@@ -8,14 +8,13 @@
 use crate::{
     format::DEPTH_STENCIL,
     gpu::{Gpu, LAYOUT, Result},
-    pipeline::{self, Graphics, Layout, PUSH_WORDS, Register, Shader},
+    pipeline::{self, PIXEL_WORDS, PUSH_WORDS, Placed, Register, Shader, Triangles},
 };
 use ash::vk;
-use ffxivk_shaders::spirv;
 
-pub struct DepthCopier<'gpu> {
-    gpu: &'gpu Gpu,
-    layout: Layout,
+pub struct DepthCopier {
+    gpu: &'static Gpu,
+    fragment: Shader,
     pipeline: vk::Pipeline,
 }
 
@@ -28,45 +27,37 @@ pub struct DepthCopy {
     pub extent: vk::Extent2D,
 }
 
-impl<'gpu> DepthCopier<'gpu> {
+impl DepthCopier {
     /// `strides` are those of the heaps that the descriptors are in.
-    pub fn new(gpu: &'gpu Gpu, strides: [u32; 2]) -> Result<Self> {
-        let shader = |stage, code: &[u8]| -> Result<Shader> {
-            let (words, _) = code.as_chunks();
-            let code: Vec<_> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
-            Ok(Shader {
-                stage,
-                set: 0,
-                interface: spirv::reflect(&code)?,
-                code,
-            })
-        };
-        let vertex = shader(
+    pub fn new(gpu: &'static Gpu, strides: [u32; 2]) -> Result<Self> {
+        let vertex = Shader::from_bytes(
             vk::ShaderStageFlagBits::VERTEX,
             include_bytes!(concat!(env!("OUT_DIR"), "/depth_copy.vert.spv")),
         )?;
-        let fragment = shader(
+        let fragment = Shader::from_bytes(
             vk::ShaderStageFlagBits::FRAGMENT,
             include_bytes!(concat!(env!("OUT_DIR"), "/depth_copy.frag.spv")),
         )?;
-        let shaders = [&vertex, &fragment];
-        let layout = Layout::new(&shaders, strides)?;
-        let state = Graphics {
-            shaders: &shaders,
-            bindings: &[],
-            attributes: &[],
-            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+        let vertex = Placed {
+            shader: &vertex,
+            first_word: 0,
+        };
+        let triangles = Triangles {
             patch_control_points: 0,
             depth_clip: false,
-            blend: &[],
-            colors: &[],
-            depth: DEPTH_STENCIL,
-            stencil: DEPTH_STENCIL,
+            mode: vk::PolygonMode::FILL,
         };
-        let pipeline = pipeline::graphics(gpu, &layout, &state)?;
+        let libraries = [
+            pipeline::vertex_input(gpu, &[], &[], vk::PrimitiveTopology::TRIANGLE_LIST)?,
+            pipeline::geometry(gpu, &[vertex], strides, triangles)?,
+            pipeline::fragment(gpu, Some(&fragment), strides)?,
+            pipeline::output(gpu, &[], &[], DEPTH_STENCIL, DEPTH_STENCIL)?,
+        ];
+        // They stay for as long as the device. The software renderer still reads them when it draws.
+        let pipeline = pipeline::link(gpu, &libraries, true)?;
         Ok(Self {
             gpu,
-            layout,
+            fragment,
             pipeline,
         })
     }
@@ -79,9 +70,9 @@ impl<'gpu> DepthCopier<'gpu> {
     /// and nothing else uses the target at the same time.
     pub unsafe fn record(&self, commands: vk::CommandBuffer, copy: &DepthCopy) {
         let mut words = [0; PUSH_WORDS];
-        for slot in &self.layout.slots {
+        for (slot, word) in self.fragment.slots.iter().zip(&mut words[PIXEL_WORDS..]) {
             if let Register::Resource(part) = slot.register {
-                words[slot.word] = copy.from[part as usize];
+                *word = copy.from[part as usize];
             }
         }
         let target = vk::RenderingAttachmentInfo::default()
@@ -107,9 +98,7 @@ impl<'gpu> DepthCopier<'gpu> {
         unsafe {
             device.cmd_begin_rendering(commands, &rendering);
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-            self.gpu
-                .heaps()
-                .cmd_push_data(commands, &words[..self.layout.words]);
+            self.gpu.heaps().cmd_push_data(commands, 0, &words);
             device.cmd_set_viewport(commands, 0, &[viewport]);
             device.cmd_set_scissor(commands, 0, &[copy.extent.into()]);
             device.cmd_set_cull_mode(commands, vk::CullModeFlags::NONE);
@@ -139,9 +128,9 @@ impl<'gpu> DepthCopier<'gpu> {
     }
 }
 
-impl Drop for DepthCopier<'_> {
+impl Drop for DepthCopier {
     fn drop(&mut self) {
-        // SAFETY: `Gpu::run` waits for the GPU, so nothing uses the pipeline any more.
+        // SAFETY: the owner waits for the GPU before it lets go of this.
         unsafe { self.gpu.device().destroy_pipeline(self.pipeline, None) };
     }
 }

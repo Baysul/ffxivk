@@ -2,7 +2,9 @@
 
 use crate::Result;
 use ffxivk_frame::{
-    Moment, Object, ObjectKind, Part, Stage, format::Shape, pairing::InputLayout,
+    Moment, Object, ObjectKind, Part, Stage,
+    format::{self, Shape},
+    pairing::InputLayout,
     recording::Recording,
 };
 use std::{collections::HashMap, env, ffi::CString};
@@ -10,9 +12,9 @@ use windows::{
     Win32::{
         Foundation::HMODULE,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_1},
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_1},
             Direct3D11::*,
-            Dxgi::Common::DXGI_FORMAT,
+            Dxgi::{Common::DXGI_FORMAT, CreateDXGIFactory1, IDXGIFactory1},
         },
         UI::WindowsAndMessaging::GetDesktopWindow,
     },
@@ -61,9 +63,11 @@ pub fn create() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
         // Wine waits for itself forever when Vulkan is the first to need the desktop.
         GetDesktopWindow();
+        // Ours only knows devices for a certain adapter.
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            &factory.EnumAdapters(0)?,
+            D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_FLAG(0),
             Some(&[D3D_FEATURE_LEVEL_11_1]),
@@ -134,7 +138,7 @@ impl Objects {
         object: &Object,
     ) -> Result<()> {
         let shape =
-            Shape::of(object.kind, &object.description).ok_or("an unusual kind of resource")?;
+            format::shape(object.kind, &object.description).ok_or("an unusual kind of resource")?;
         let parts = recording
             .contents(object.address, Moment::Before)
             .ok_or("the contents are missing")?;

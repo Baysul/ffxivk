@@ -1,4 +1,4 @@
-//! What this project needs of `VK_EXT_descriptor_heap`, one descriptor at a time.
+//! What this project needs of `VK_EXT_descriptor_heap`.
 
 use ash::{VkResult, ext, vk};
 use std::ptr::null;
@@ -71,6 +71,15 @@ impl Device {
         unsafe { self.0.write_sampler_descriptors(&[*sampler], &[target]) }
     }
 
+    /// The number of a border colour that is not one of Vulkan's own. It stays.
+    pub fn border(&self, color: [f32; 4]) -> VkResult<u32> {
+        // Without a format, which needs a feature that every `Gpu` has.
+        let info = vk::SamplerCustomBorderColorCreateInfoEXT::default()
+            .custom_border_color(vk::ClearColorValue { float32: color });
+        // SAFETY: the info points to nothing.
+        unsafe { self.0.register_custom_border_color(&info, false) }
+    }
+
     /// Writes the descriptor of an image to `target`.
     ///
     /// # Safety
@@ -108,6 +117,41 @@ impl Device {
         };
         // SAFETY: the data is what this kind of descriptor takes, and the caller guarantees the rest.
         unsafe { self.write_resource(kind, data, target) }
+    }
+
+    /// Writes the descriptors of buffers one after the other, `stride` bytes apart. Each call into the driver takes time by
+    /// itself, above all under Wine, so many descriptors go into one.
+    ///
+    /// # Safety
+    /// As for [`Self::write_buffer`], for each of the ranges. `size` is that of the device's buffer descriptors.
+    pub unsafe fn write_buffers(
+        &self,
+        ranges: &[vk::DeviceAddressRangeEXT],
+        kind: vk::DescriptorType,
+        target: &mut [u8],
+        (stride, size): (usize, usize),
+    ) -> VkResult<()> {
+        const AT_ONCE: usize = 256;
+        let mut infos = [vk::ResourceDescriptorInfoEXT::default(); AT_ONCE];
+        let mut targets = [vk::HostAddressRangeEXT::default(); AT_ONCE];
+        let parts = target.chunks_mut(stride * AT_ONCE);
+        for (ranges, part) in ranges.chunks(AT_ONCE).zip(parts) {
+            for (at, (range, memory)) in ranges.iter().zip(part.chunks_mut(stride)).enumerate() {
+                let data = vk::ResourceDescriptorDataEXT {
+                    p_address_range: range,
+                };
+                infos[at] = vk::ResourceDescriptorInfoEXT::default().ty(kind).data(data);
+                targets[at] = vk::HostAddressRangeEXT::default().address(&mut memory[..size]);
+            }
+            let count = ranges.len();
+            // SAFETY: the data is what this kind of descriptor takes, every pointer is valid for the call, and the caller
+            // guarantees the rest.
+            unsafe {
+                self.0
+                    .write_resource_descriptors(&infos[..count], &targets[..count])?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes a descriptor that shows nothing.
@@ -151,17 +195,17 @@ impl Device {
         }
     }
 
-    /// Replaces the start of the push data.
+    /// Replaces the push data from word number `first` on.
     ///
     /// # Safety
     /// As for `vkCmdPushDataEXT`.
-    pub unsafe fn cmd_push_data(&self, commands: vk::CommandBuffer, words: &[u32]) {
+    pub unsafe fn cmd_push_data(&self, commands: vk::CommandBuffer, first: u32, words: &[u32]) {
         let data = vk::HostAddressRangeConstEXT {
             address: words.as_ptr().cast(),
             size: size_of_val(words),
             ..Default::default()
         };
-        let info = vk::PushDataInfoEXT::default().data(data);
+        let info = vk::PushDataInfoEXT::default().offset(first * 4).data(data);
         // SAFETY: the caller guarantees it, and the pointer is valid for the call.
         unsafe { self.0.cmd_push_data(commands, &info) };
     }
