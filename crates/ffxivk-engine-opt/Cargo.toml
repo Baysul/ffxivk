@@ -1,0 +1,22 @@
+[package]
+name = "ffxivk-engine-opt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ffxivk-core = { path = "../ffxivk-core" }
+libmimalloc-sys = "3.7.3"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Kernel",
+    "Win32_System_Threading",
+]
+
+[lints]
+workspace = true
