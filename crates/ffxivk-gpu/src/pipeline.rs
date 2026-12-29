@@ -60,22 +60,22 @@ pub struct Slot {
 
 pub struct Shader {
     pub stage: vk::ShaderStageFlagBits,
-    pub code: Vec<u32>,
     pub interface: Interface,
     pub slots: Vec<Slot>,
 }
 
 impl Shader {
-    /// The same as [`Self::new`], for SPIR-V as a file has it.
-    pub fn from_bytes(stage: vk::ShaderStageFlagBits, code: &[u8]) -> Result<Self> {
+    /// The same as [`Self::new`], for SPIR-V as a file has it. Returns the metadata and parsed words.
+    pub fn from_bytes(stage: vk::ShaderStageFlagBits, code: &[u8]) -> Result<(Self, Vec<u32>)> {
         let (words, _) = code.as_chunks();
-        let code = words.iter().map(|word| u32::from_le_bytes(*word));
-        Self::new(stage, code.collect())
+        let code: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        let shader = Self::new(stage, &code)?;
+        Ok((shader, code))
     }
 
     /// `code` is SPIR-V whose descriptors have the bindings of [`binding`].
-    pub fn new(stage: vk::ShaderStageFlagBits, code: Vec<u32>) -> Result<Self> {
-        let interface = spirv::reflect(&code)?;
+    pub fn new(stage: vk::ShaderStageFlagBits, code: &[u32]) -> Result<Self> {
+        let interface = spirv::reflect(code)?;
         let slots = interface
             .descriptors
             .iter()
@@ -89,17 +89,17 @@ impl Shader {
             .collect();
         Ok(Self {
             stage,
-            code,
             interface,
             slots,
         })
     }
 }
 
-/// A shader with the place of its words in the push data.
+/// A shader with its SPIR-V words and the place of its descriptors in the push data.
 #[derive(Clone, Copy)]
 pub struct Placed<'a> {
     pub shader: &'a Shader,
+    pub code: &'a [u32],
     pub first_word: usize,
 }
 
@@ -150,7 +150,7 @@ fn with_stages(
     let mut modules = Vec::new();
     let made = (|| {
         for placed in shaders {
-            let info = vk::ShaderModuleCreateInfo::default().code(&placed.shader.code);
+            let info = vk::ShaderModuleCreateInfo::default().code(placed.code);
             // SAFETY: the code comes from the compiler.
             modules.push(unsafe { gpu.device().create_shader_module(&info, None) }?);
         }
@@ -308,9 +308,14 @@ pub fn geometry(
 }
 
 /// The pixel shader, if there is one.
-pub fn fragment(gpu: &Gpu, shader: Option<&Shader>, strides: [u32; 2]) -> Result<vk::Pipeline> {
-    let placed = shader.map(|shader| Placed {
+pub fn fragment(
+    gpu: &Gpu,
+    shader: Option<(&Shader, &[u32])>,
+    strides: [u32; 2],
+) -> Result<vk::Pipeline> {
+    let placed = shader.map(|(shader, code)| Placed {
         shader,
+        code,
         first_word: PIXEL_WORDS,
     });
     let samples = vk::PipelineMultisampleStateCreateInfo::default()
@@ -387,11 +392,17 @@ pub fn link(gpu: &Gpu, libraries: &[vk::Pipeline; 4], optimizes: bool) -> Result
     create(gpu, info)
 }
 
-pub fn compute(gpu: &Gpu, shader: &Shader, strides: [u32; 2]) -> Result<vk::Pipeline> {
+pub fn compute(
+    gpu: &Gpu,
+    shader: &Shader,
+    code: &[u32],
+    strides: [u32; 2],
+) -> Result<vk::Pipeline> {
     let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
         .flags(vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT);
     let placed = Placed {
         shader,
+        code,
         first_word: 0,
     };
     with_stages(gpu, &[placed], strides, |stages| {

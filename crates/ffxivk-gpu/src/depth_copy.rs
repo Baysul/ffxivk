@@ -30,16 +30,17 @@ pub struct DepthCopy {
 impl DepthCopier {
     /// `strides` are those of the heaps that the descriptors are in.
     pub fn new(gpu: &'static Gpu, strides: [u32; 2]) -> Result<Self> {
-        let vertex = Shader::from_bytes(
+        let (vertex, vertex_code) = Shader::from_bytes(
             vk::ShaderStageFlagBits::VERTEX,
             include_bytes!(concat!(env!("OUT_DIR"), "/depth_copy.vert.spv")),
         )?;
-        let fragment = Shader::from_bytes(
+        let (fragment, fragment_code) = Shader::from_bytes(
             vk::ShaderStageFlagBits::FRAGMENT,
             include_bytes!(concat!(env!("OUT_DIR"), "/depth_copy.frag.spv")),
         )?;
         let vertex = Placed {
             shader: &vertex,
+            code: &vertex_code,
             first_word: 0,
         };
         let triangles = Triangles {
@@ -50,7 +51,7 @@ impl DepthCopier {
         let libraries = [
             pipeline::vertex_input(gpu, &[], &[], vk::PrimitiveTopology::TRIANGLE_LIST)?,
             pipeline::geometry(gpu, &[vertex], strides, triangles)?,
-            pipeline::fragment(gpu, Some(&fragment), strides)?,
+            pipeline::fragment(gpu, Some((&fragment, &fragment_code)), strides)?,
             pipeline::output(gpu, &[], &[], DEPTH_STENCIL, DEPTH_STENCIL)?,
         ];
         // They stay for as long as the device. The software renderer still reads them when it draws.

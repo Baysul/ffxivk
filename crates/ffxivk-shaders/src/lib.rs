@@ -1,5 +1,6 @@
 //! Turns the game's DXBC shaders into SPIR-V and describes what a pipeline needs to know about them.
 
+pub mod cache;
 pub mod corpus;
 pub mod dxbc_spirv;
 pub mod signature;

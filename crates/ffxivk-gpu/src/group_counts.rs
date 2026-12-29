@@ -38,10 +38,10 @@ impl GroupCounts {
     /// `strides` are those of the heaps.
     pub fn new(gpu: &'static Gpu, strides: [u32; 2]) -> Result<Self> {
         let code = include_bytes!(concat!(env!("OUT_DIR"), "/group_counts.comp.spv"));
-        let shader = Shader::from_bytes(vk::ShaderStageFlagBits::COMPUTE, code)?;
+        let (shader, words) = Shader::from_bytes(vk::ShaderStageFlagBits::COMPUTE, code)?;
         Ok(Self {
             gpu,
-            pipeline: pipeline::compute(gpu, &shader, strides)?,
+            pipeline: pipeline::compute(gpu, &shader, &words, strides)?,
         })
     }
 

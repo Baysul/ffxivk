@@ -8,8 +8,14 @@ publish.workspace = true
 
 [dependencies]
 ash = { package = "lye", version = "0.1" }
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 libloading = "0.8"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+rustc-hash = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

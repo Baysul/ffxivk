@@ -13,7 +13,9 @@ pub(crate) type Checksum = [u8; 16];
 /// A shader of the game, which can have been made more than once.
 pub struct Shader {
     pub stage: Stage,
-    dxbc: Vec<u8>,
+    checksum: Checksum,
+    /// Dropped for pixel shaders once compiled, since they have no variants and only one library.
+    dxbc: Mutex<Option<Vec<u8>>>,
     /// Of a vertex shader.
     inputs: Vec<Input>,
     /// The only one of a shader without inputs.
@@ -34,12 +36,24 @@ type Compiled = OnceLock<std::result::Result<Program, String>>;
 pub(crate) struct Program {
     pub code: pipeline::Shader,
     checksum: String,
+    owner: &'static Shader,
+    kinds: Box<[Kind]>,
+    /// Compiled SPIR-V kept until the first pipeline library consumes it.
+    spirv: Mutex<Option<Vec<u32>>>,
 }
 
 impl Program {
     /// Enough of its checksum to tell it from others.
     pub fn name(&self) -> &str {
         &self.checksum[..8]
+    }
+
+    /// Takes the compiled SPIR-V if it is still waiting for its first pipeline, or fetches it again from the compiler/cache.
+    pub fn take_spirv(&self, device: &Device) -> Result<Vec<u32>> {
+        if let Some(spirv) = lock(&self.spirv).take() {
+            return Ok(spirv);
+        }
+        self.owner.compile_spirv(device, &self.kinds)
     }
 }
 
@@ -71,7 +85,7 @@ const fn vulkan_stage(stage: Stage) -> (vk::ShaderStageFlagBits, u32) {
 }
 
 impl Shader {
-    fn new(stage: Stage, dxbc: &[u8]) -> Result<Self> {
+    fn new(stage: Stage, checksum: Checksum, dxbc: &[u8]) -> Result<Self> {
         let inputs = if stage == Stage::Vertex {
             signature::inputs(dxbc).ok_or("a vertex shader without a list of inputs")?
         } else {
@@ -79,7 +93,8 @@ impl Shader {
         };
         Ok(Self {
             stage,
-            dxbc: dxbc.to_vec(),
+            checksum,
+            dxbc: Mutex::new(Some(dxbc.to_vec())),
             inputs,
             program: OnceLock::new(),
             variants: Mutex::new(Vec::new()),
@@ -119,16 +134,32 @@ impl Shader {
 
     /// Whether its checksum starts with this, which tells it from all others that matter.
     pub fn is(&self, checksum: [u8; 4]) -> bool {
-        self.dxbc.get(4..8) == Some(&checksum)
+        self.checksum[..4] == checksum
+    }
+
+    /// Descriptor slots read by a non-vertex shader.
+    pub fn slots(&'static self, device: &Device) -> Result<&'static [pipeline::Slot]> {
+        Ok(&self.program(device, &[])?.code.slots)
     }
 
     /// As in the names of the files that `FFXIVK_SHADERS` saves.
     fn checksum(&self) -> String {
-        let checksum = self.dxbc.get(4..20).unwrap_or_default();
-        checksum.iter().map(|byte| format!("{byte:02x}")).collect()
+        self.checksum
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
-    fn compile(&self, device: &Device, kinds: &[Kind]) -> Result<Program> {
+    fn compile_spirv(&self, device: &Device, kinds: &[Kind]) -> Result<Vec<u32>> {
+        let dxbc = {
+            let mut stored = lock(&self.dxbc);
+            if self.stage == Stage::Pixel {
+                stored.take()
+            } else {
+                stored.clone()
+            }
+        }
+        .ok_or("shader bytecode was already freed")?;
         let mut inputs = self.inputs.clone();
         for (input, kind) in inputs.iter_mut().zip(kinds) {
             input.kind = *kind;
@@ -136,17 +167,26 @@ impl Shader {
         let changed = if inputs == self.inputs {
             None
         } else {
-            signature::with_kinds(&self.dxbc, &inputs)
+            signature::with_kinds(&dxbc, &inputs)
         };
-        let (stage, set) = vulkan_stage(self.stage);
-        let dxbc = changed.as_ref().unwrap_or(&self.dxbc);
-        let code = pipeline::Shader::new(stage, device.compiler.compile(dxbc, set)?)?;
+        let (_, set) = vulkan_stage(self.stage);
+        let dxbc = changed.as_deref().unwrap_or(&dxbc);
+        device.compiler.compile(dxbc, set)
+    }
+
+    fn compile(&'static self, device: &Device, kinds: &[Kind]) -> Result<Program> {
+        let (stage, _) = vulkan_stage(self.stage);
+        let spirv = self.compile_spirv(device, kinds)?;
+        let code = pipeline::Shader::new(stage, &spirv)?;
         if code.interface.picks_viewport {
             return Err("a shader that picks a viewport".into());
         }
         Ok(Program {
             code,
             checksum: self.checksum(),
+            owner: self,
+            kinds: kinds.into(),
+            spirv: Mutex::new(Some(spirv)),
         })
     }
 
@@ -178,18 +218,22 @@ impl Device {
         if let Some(shader) = lock(&self.shaders).get(&checksum) {
             return Ok(checked(shader)?);
         }
-        let shader = Shader::new(stage, dxbc)?;
-        let shader = *lock(&self.shaders)
-            .entry(checksum)
-            .or_insert_with(|| Box::leak(Box::new(shader)));
+        let shader = Shader::new(stage, checksum, dxbc)?;
+        let mut inserted = false;
+        let shader = *lock(&self.shaders).entry(checksum).or_insert_with(|| {
+            inserted = true;
+            Box::leak(Box::new(shader))
+        });
         // Another thread can have been faster.
         let shader = checked(shader)?;
-        self.workers.add(When::Soon, move |device| {
-            // An error comes back to whoever draws with it.
-            if let Ok(program) = shader.program(device, &shader.usual_kinds()) {
-                device.pipelines.prepare(device, shader.stage, program);
-            }
-        });
+        if inserted {
+            self.workers.add(When::Soon, move |device| {
+                // An error comes back to whoever draws with it.
+                if let Ok(program) = shader.program(device, &shader.usual_kinds()) {
+                    device.pipelines.prepare(device, shader.stage, program);
+                }
+            });
+        }
         Ok(shader)
     }
 }

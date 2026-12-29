@@ -35,8 +35,8 @@ impl Converter {
     /// `strides` are those of the heaps that the descriptors are in.
     pub fn new(gpu: &'static Gpu, strides: [u32; 2]) -> Result<Self> {
         let pass = |code: &[u8]| -> Result<_> {
-            let shader = Shader::from_bytes(vk::ShaderStageFlagBits::COMPUTE, code)?;
-            let pipeline = pipeline::compute(gpu, &shader, strides)?;
+            let (shader, words) = Shader::from_bytes(vk::ShaderStageFlagBits::COMPUTE, code)?;
+            let pipeline = pipeline::compute(gpu, &shader, &words, strides)?;
             Ok(Pass { shader, pipeline })
         };
         Ok(Self {

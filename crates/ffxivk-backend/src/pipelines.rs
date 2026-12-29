@@ -17,7 +17,11 @@ use ffxivk_gpu::{
 use rustc_hash::FxHashMap;
 use std::{
     hash::Hash,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 type Made = std::result::Result<vk::Pipeline, String>;
@@ -139,8 +143,29 @@ impl Pipeline {
         if let Some(better) = self.better.get() {
             return Ok(*better);
         }
-        self.made.wait().clone().map_err(Into::into)
+        let made = self.made.get().unwrap_or_else(|| {
+            let start = Instant::now();
+            let made = self.made.wait();
+            WAITS.fetch_add(1, Ordering::Relaxed);
+            let waited = start.elapsed().as_nanos() as u64;
+            WAITED.fetch_add(waited, Ordering::Relaxed);
+            made
+        });
+        made.clone().map_err(Into::into)
     }
+}
+
+/// How often a frame waited for a pipeline, and how many nanoseconds, on all threads together.
+static WAITS: AtomicU32 = AtomicU32::new(0);
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// How often somebody waited for a pipeline since the last time, and for how long.
+pub fn take_waits() -> (u32, Duration) {
+    let waited = WAITED.swap(0, Ordering::Relaxed);
+    (
+        WAITS.swap(0, Ordering::Relaxed),
+        Duration::from_nanos(waited),
+    )
 }
 
 #[derive(Default)]
@@ -198,9 +223,17 @@ impl Pipelines {
 
     fn geometry(&self, device: &Device, key: GeometryKey) -> Result<vk::Pipeline> {
         self.geometries.get(key, || {
-            let shaders: Vec<_> = place(key.vertex, key.others)
-                .map(|placed| Placed {
+            let placed: Vec<_> = place(key.vertex, key.others).collect();
+            let codes: Vec<_> = placed
+                .iter()
+                .map(|placed| placed.program.take_spirv(device))
+                .collect::<Result<_>>()?;
+            let shaders: Vec<_> = placed
+                .iter()
+                .zip(&codes)
+                .map(|(placed, code)| Placed {
                     shader: &placed.program.code,
+                    code,
                     first_word: placed.first_word,
                 })
                 .collect();
@@ -210,7 +243,12 @@ impl Pipelines {
 
     fn pixel(&self, device: &Device, program: Option<&'static Program>) -> Result<vk::Pipeline> {
         self.pixels.get(program, || {
-            let shader = program.map(|program| &program.code);
+            let code = program
+                .map(|program| program.take_spirv(device))
+                .transpose()?;
+            let shader = program
+                .zip(code.as_deref())
+                .map(|(p, code)| (&p.code, code));
             pipeline::fragment(device.gpu, shader, device.heaps.strides())
         })
     }
@@ -319,7 +357,9 @@ impl Pipelines {
         let pipeline: &'static Pipeline =
             Box::leak(Box::new(Pipeline::new(vec![shader], Vec::new())));
         device.workers.add(When::Now, move |device| {
-            let made = pipeline::compute(device.gpu, &program.code, device.heaps.strides());
+            let made = program.take_spirv(device).and_then(|code| {
+                pipeline::compute(device.gpu, &program.code, &code, device.heaps.strides())
+            });
             let _ = pipeline.made.set(made.map_err(|error| error.to_string()));
         });
         pipeline

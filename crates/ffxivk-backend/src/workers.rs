@@ -26,8 +26,34 @@ struct Jobs {
     /// By [`When`].
     waiting: [VecDeque<Job>; 3],
     running: usize,
-    /// How many of them are for [`When::Later`].
+    /// How many of them are for [`When::Soon`] and [`When::Later`].
+    running_soon: usize,
     running_later: usize,
+}
+
+impl Jobs {
+    fn next(&mut self) -> Option<(When, Job)> {
+        if let Some(job) = self.waiting[When::Now as usize].pop_front() {
+            return Some((When::Now, job));
+        }
+        if self.running_soon < MOST_SOON
+            && let Some(job) = self.waiting[When::Soon as usize].pop_front()
+        {
+            return Some((When::Soon, job));
+        }
+        if self.running_later < MOST_LATER
+            && let Some(job) = self.waiting[When::Later as usize].pop_front()
+        {
+            return Some((When::Later, job));
+        }
+        None
+    }
+
+    fn has_runnable(&self) -> bool {
+        !self.waiting[When::Now as usize].is_empty()
+            || (self.running_soon < MOST_SOON && !self.waiting[When::Soon as usize].is_empty())
+            || (self.running_later < MOST_LATER && !self.waiting[When::Later as usize].is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -39,8 +65,10 @@ pub(crate) struct Workers {
 
 /// Cores that are left for the game.
 const SPARE_CORES: usize = 2;
+/// The most jobs for [`When::Soon`] at once, so shader compilation at startup does not starve the game or plugins.
+const MOST_SOON: usize = 4;
 /// The most jobs for [`When::Later`] at once. Nobody waits for them, and the game needs its cores when a scene starts.
-const MOST_LATER: usize = 3;
+const MOST_LATER: usize = 2;
 
 impl Workers {
     pub fn new() -> Self {
@@ -64,22 +92,25 @@ impl Workers {
     fn work(&self, device: &'static Device) {
         let mut jobs = lock(&self.jobs);
         loop {
-            let kinds = if jobs.running_later < MOST_LATER {
-                3
-            } else {
-                2
-            };
-            let mut waiting = jobs.waiting[..kinds].iter_mut().enumerate();
-            let next = waiting.find_map(|(kind, jobs)| Some((kind, jobs.pop_front()?)));
-            if let Some((kind, job)) = next {
-                let later = usize::from(kind == When::Later as usize);
+            if let Some((when, job)) = jobs.next() {
                 jobs.running += 1;
-                jobs.running_later += later;
+                match when {
+                    When::Now => {}
+                    When::Soon => jobs.running_soon += 1,
+                    When::Later => jobs.running_later += 1,
+                }
                 drop(jobs);
                 job(device);
                 jobs = lock(&self.jobs);
                 jobs.running -= 1;
-                jobs.running_later -= later;
+                match when {
+                    When::Now => {}
+                    When::Soon => jobs.running_soon -= 1,
+                    When::Later => jobs.running_later -= 1,
+                }
+                if jobs.has_runnable() {
+                    self.added.notify_one();
+                }
                 self.done.notify_all();
             } else {
                 jobs = wait(&self.added, jobs);
