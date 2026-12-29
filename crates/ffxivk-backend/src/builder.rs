@@ -115,6 +115,8 @@ pub struct Builder {
     pub(crate) frame: Frame,
     /// Where each state is in [`Frame::fixed`].
     fixed: FxHashMap<Fixed, usize>,
+    /// The last one of them that came from the engine.
+    last_fixed: Option<(PackedFixed, usize)>,
     seen: Seen,
     occlusion: Occlusion,
     /// How often a shader expected another kind of view than the one that was bound.
@@ -150,7 +152,30 @@ struct Seen {
     constants: FxHashMap<(Address, u32), u32>,
     /// By the engine's declaration, its shader, the elements that step per instance, and D3D11's shader.
     inputs: FxHashMap<(Address, Address, u32, Address), &'static VertexInput>,
+    /// The last pipeline.
+    graphics: Option<(Recipe, &'static Pipeline)>,
 }
+
+/// All that a pipeline is made from, in the engine's form. A [`Key`] takes much longer to put together.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Recipe {
+    declaration: Address,
+    vertex_shader: Address,
+    per_instance: u32,
+    /// D3D11's, from [`Stage::Vertex`] to [`Stage::Pixel`].
+    shaders: [Address; Stage::Pixel as usize + 1],
+    topology: u32,
+    rasterizer: u32,
+    blend: [u32; TARGETS],
+    independent_blend: bool,
+    colors: [vk::Format; TARGETS],
+    color_count: usize,
+    depth: vk::Format,
+}
+
+/// What a [`Fixed`] is made from, in the engine's form: the rasterizer, the depth state, the stencil state, and the format of the depth
+/// target.
+type PackedFixed = (u32, u32, u64, Option<u32>);
 
 /// The elements of an input layout with the shader that they are for.
 type InputKey = (usize, Vec<input::InputElement>);
@@ -173,6 +198,7 @@ impl Builder {
             room: 0,
             frame: Frame::default(),
             fixed: FxHashMap::default(),
+            last_fixed: None,
             seen: Seen::default(),
             occlusion: Occlusion::default(),
             mismatches: 0,
@@ -205,6 +231,7 @@ impl Builder {
     pub fn forget(&mut self) {
         self.seen.constants.clear();
         self.seen.inputs.clear();
+        self.seen.graphics = None;
     }
 
     /// Goes on with the frame.
@@ -232,6 +259,7 @@ impl Builder {
         self.stop_counting();
         self.end_step();
         self.fixed.clear();
+        self.last_fixed = None;
         let frame = std::mem::replace(&mut self.frame, self.device.spare.take());
         self.rooms[self.room].write(self.device)?;
         Ok(frame)
@@ -757,6 +785,31 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
         targets: &Targets,
         rasterizer: &description::Rasterizer,
     ) -> Result<&'static Pipeline> {
+        let colors = targets
+            .colors
+            .map(|color| color.map_or(vk::Format::UNDEFINED, |color| color.format));
+        let color_count = targets.color_count;
+        let depth = targets
+            .depth
+            .map_or(vk::Format::UNDEFINED, |depth| depth.format);
+        let recipe = matches!(states, States::Packed).then(|| Recipe {
+            declaration: bound.declaration,
+            vertex_shader: bound.vertex_shader,
+            per_instance: bound.per_instance,
+            shaders: std::array::from_fn(|stage| bound.stages[stage].shader),
+            topology: bound.topology,
+            rasterizer: bound.rasterizer,
+            blend: bound.blend,
+            independent_blend: bound.independent_blend,
+            colors,
+            color_count,
+            depth,
+        });
+        if let Some((last, pipeline)) = &self.builder.seen.graphics
+            && recipe.as_ref() == Some(last)
+        {
+            return Ok(pipeline);
+        }
         let (vertex, blend) = match states {
             States::Packed => (
                 self.vertex_input(bound)?,
@@ -775,42 +828,59 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
             mode: state::polygon_mode(rasterizer),
             output: OutputKey {
                 blend,
-                colors: targets
-                    .colors
-                    .map(|color| color.map_or(vk::Format::UNDEFINED, |color| color.format)),
-                color_count: targets.color_count,
-                depth: targets
-                    .depth
-                    .map_or(vk::Format::UNDEFINED, |depth| depth.format),
+                colors,
+                color_count,
+                depth,
             },
         };
-        if let Some((last, pipeline)) = &self.builder.last_graphics
-            && *last == key
-        {
-            return Ok(pipeline);
-        }
-        let known = self.builder.graphics.get(&key).copied();
-        let pipeline = known.unwrap_or_else(|| {
-            let pipeline = Pipelines::graphics(self.builder.device, key.clone());
-            self.builder.graphics.insert(key.clone(), pipeline);
+        let last = self.builder.last_graphics.as_ref();
+        let last = last.and_then(|(last, pipeline)| (*last == key).then_some(*pipeline));
+        let pipeline = last.unwrap_or_else(|| {
+            let known = self.builder.graphics.get(&key).copied();
+            let pipeline = known.unwrap_or_else(|| {
+                let pipeline = Pipelines::graphics(self.builder.device, key.clone());
+                self.builder.graphics.insert(key.clone(), pipeline);
+                pipeline
+            });
+            self.builder.last_graphics = Some((key, pipeline));
             pipeline
         });
-        self.builder.last_graphics = Some((key, pipeline));
+        if let Some(recipe) = recipe {
+            self.builder.seen.graphics = Some((recipe, pipeline));
+        }
         Ok(pipeline)
     }
 
+    /// Where the state of a draw that is not in its pipeline is in [`Frame::fixed`].
     fn fixed(
         &mut self,
-        (depth, reference): (description::DepthStencil, u32),
+        bound: &Bound,
+        states: States<'_>,
         rasterizer: &description::Rasterizer,
         depth_format: Option<u32>,
     ) -> Result<usize> {
+        let packed: Option<PackedFixed> = matches!(states, States::Packed).then_some((
+            bound.rasterizer,
+            bound.depth_state,
+            bound.stencil_state,
+            depth_format,
+        ));
+        if let Some((last, at)) = self.builder.last_fixed
+            && packed == Some(last)
+        {
+            return Ok(at);
+        }
+        let (depth, reference) = states.depth_stencil(bound);
         let fixed = Fixed::new(rasterizer, &depth, reference, depth_format)?;
         let list = &mut self.builder.frame.fixed;
-        Ok(*self.builder.fixed.entry(fixed).or_insert_with(|| {
+        let at = *self.builder.fixed.entry(fixed).or_insert_with(|| {
             list.push(fixed);
             list.len() - 1
-        }))
+        });
+        if let Some(packed) = packed {
+            self.builder.last_fixed = Some((packed, at));
+        }
+        Ok(at)
     }
 
     /// Where a buffer with vertices or indices is.
@@ -1474,8 +1544,7 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         if checks_pipeline {
             pipeline.handle()?;
         }
-        let depth_stencil = states.depth_stencil(bound);
-        let fixed = self.fixed(depth_stencil, &rasterizer, depth_format)?;
+        let fixed = self.fixed(bound, states, &rasterizer, depth_format)?;
         let (push, first_word) = self.push(bound, states, pipeline)?;
         let vertex_buffers = self.streams(bound, pipeline)?;
         let indices = if counts.indexed {
