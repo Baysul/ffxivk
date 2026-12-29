@@ -20,3 +20,10 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+# Dalamud has Wine read the debug information of all libraries in the game, and Wine crashes on some of ours.
+strip = "debuginfo"
+
+# To see functions and lines in a profiler. Not for the game with Dalamud, see above.
+[profile.profiling]
+inherits = "release"
+strip = "none"
