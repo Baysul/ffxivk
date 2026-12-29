@@ -65,6 +65,9 @@ dependencies = [
 [[package]]
 name = "ffxivk-core"
 version = "0.1.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "ffxivk-dgc-bench"
