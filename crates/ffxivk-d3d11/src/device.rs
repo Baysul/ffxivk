@@ -3,6 +3,7 @@
 use crate::{
     context::ContextObject,
     interfaces::{IDXGIVkSwapChain, IDXGIVkSwapChainFactory, IDXGIVkSwapChainFactory_Impl},
+    listener,
     live::live,
     log,
     objects::{
@@ -83,7 +84,9 @@ pub fn context() -> Option<ID3D11DeviceContext> {
 pub fn create(adapter: IDXGIAdapter, flags: u32) -> ID3D11Device {
     let shared = DEVICE.get_or_init(|| {
         let device = ComObject::new(DeviceObject { adapter, flags });
-        Shared(device.to_interface(), ContextObject::immediate().into())
+        let context = ID3D11DeviceContext1::from(ContextObject::immediate()).into();
+        listener::remember(&context);
+        Shared(device.to_interface(), context)
     });
     shared.0.clone()
 }
@@ -743,7 +746,8 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
-        to.write(Some(ContextObject::deferred().into()))
+        let context = ID3D11DeviceContext1::from(ContextObject::deferred());
+        to.write(Some(context.into()))
     }
 
     fn OpenSharedResource(&self, _: HANDLE, _: *const GUID, _: *mut *mut c_void) -> Result<()> {

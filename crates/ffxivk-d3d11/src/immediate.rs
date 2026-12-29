@@ -6,7 +6,7 @@
 
 use crate::objects::{
     BlendObject, DepthStateObject, InputLayoutObject, Part, RasterizerObject, SamplerObject,
-    address, find, part,
+    address, buffer, find, part,
 };
 use ffxivk_backend::own::{self, ALL_RESOURCES, ALL_UNORDERED, Own};
 use ffxivk_cmd_ir::{
@@ -34,11 +34,20 @@ const ALL_STREAMS: usize = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT as usize;
 pub const ALL_TARGETS: usize = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT as usize;
 const ALL_VIEWPORTS: usize = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE as usize;
 
+/// The first constant of a buffer that a stage gets, and how many. A constant has 16 bytes.
+pub type ConstantRange = [u32; 2];
+/// As many as a shader can read, for a buffer that counts as a whole.
+const ALL_CONSTANTS: ConstantRange = [0, D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT];
+/// Ranges start and end at a multiple of this.
+const CONSTANT_STEP: u32 = 16;
+
 /// The objects of one shader stage.
 #[derive(Clone)]
 pub struct StageObjects {
     pub shader: Option<ID3D11DeviceChild>,
     pub constants: [Option<ID3D11Buffer>; CONSTANT_SLOTS],
+    /// Only for slots that have a buffer.
+    pub ranges: [ConstantRange; CONSTANT_SLOTS],
     pub views: [Option<ID3D11ShaderResourceView>; ALL_RESOURCES],
     pub samplers: [Option<ID3D11SamplerState>; SAMPLER_SLOTS],
 }
@@ -115,6 +124,7 @@ impl Immediate {
             stages: std::array::from_fn(|_| StageObjects {
                 shader: None,
                 constants: [const { None }; _],
+                ranges: [ALL_CONSTANTS; _],
                 views: [const { None }; _],
                 samplers: [const { None }; _],
             }),
@@ -160,14 +170,65 @@ impl Immediate {
         count: u32,
         from: *const Option<ID3D11Buffer>,
     ) {
-        let bound = &mut self.bound.stages[stage as usize].constants;
-        let slots = &mut self.stages[stage as usize].constants;
         // SAFETY: the caller guarantees it.
+        unsafe { self.set_constant_ranges(stage, first, count, from, |_| ALL_CONSTANTS) };
+    }
+
+    /// The same, with what the stage gets of each of them. Changes nothing if one of the ranges or slots is not allowed.
+    ///
+    /// # Safety
+    /// As for [`set`].
+    pub unsafe fn set_constant_ranges(
+        &mut self,
+        stage: Stage,
+        first: u32,
+        count: u32,
+        from: *const Option<ID3D11Buffer>,
+        range: impl Fn(usize) -> ConstantRange,
+    ) {
+        let is_allowed = |[start, length]: ConstantRange| {
+            start.is_multiple_of(CONSTANT_STEP)
+                && length.is_multiple_of(CONSTANT_STEP)
+                && length <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
+        };
+        // Without a buffer, nobody has to say something that makes sense.
+        let is_empty = |index: usize| {
+            // SAFETY: the caller guarantees it.
+            from.is_null() || unsafe { (*from.add(index)).is_none() }
+        };
+        if first as usize + count as usize > CONSTANT_SLOTS
+            || !(0..count as usize).all(|index| is_empty(index) || is_allowed(range(index)))
+        {
+            return;
+        }
+        let bound = &mut self.bound.stages[stage as usize].constants;
+        let objects = &mut self.stages[stage as usize];
+        let (slots, ranges) = (&mut objects.constants, &mut objects.ranges);
+        // SAFETY: the caller guarantees it, and the slot keeps the buffer alive.
         unsafe {
-            set(slots, first, count, from, |slot, buffer| {
-                bound[slot] = Constants {
-                    data: data(buffer),
-                    size: 0,
+            set(slots, first, count, from, |slot, object| {
+                if object.is_null() {
+                    bound[slot] = Constants::default();
+                    return;
+                }
+                let [start, length] = range(slot - first as usize);
+                ranges[slot] = [start, length];
+                let size = buffer(object).map_or(0, |buffer| buffer.buffer.size);
+                let bytes = length * 16;
+                bound[slot] = if start == 0 && bytes >= size {
+                    Constants {
+                        data: data(object),
+                        ..Constants::default()
+                    }
+                } else if length == 0 {
+                    Constants::default()
+                } else {
+                    Constants {
+                        data: data(object),
+                        size: bytes,
+                        // Past the end of any buffer, if it does not fit.
+                        offset: start.saturating_mul(16),
+                    }
                 };
             });
         }
@@ -223,7 +284,10 @@ impl Immediate {
             return;
         }
         for stage in Stage::ALL {
-            self.empty_views(stage, 0..ALL_RESOURCES, written);
+            let mut views = self.stages[stage as usize].views.iter();
+            if views.any(Option::is_some) {
+                self.empty_views(stage, 0..ALL_RESOURCES, written);
+            }
         }
     }
 
@@ -413,6 +477,11 @@ impl Immediate {
             let count = engine.target_count.min(TARGETS) as u32;
             self.set_targets(count, targets.as_ptr(), object(engine.depth));
         }
+        self.follow_views(engine);
+    }
+
+    /// The same for the viewports and the scissor rectangle.
+    pub fn follow_views(&mut self, engine: &Bound) {
         let viewports = &engine.viewports[..engine.viewport_count.min(TARGETS)];
         let viewports = viewports.iter().map(|viewport| D3D11_VIEWPORT {
             TopLeftX: viewport[0],

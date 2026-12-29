@@ -243,6 +243,7 @@ impl Kept {
             Constants {
                 data: Data::Memory(from),
                 size,
+                ..
             } if size as usize >= size_of::<Cover>() => MEMORY.value(from)?,
             _ => return None,
         };
@@ -592,6 +593,7 @@ impl Tones {
             bound.stages[Stage::Vertex as usize].constants[0] = Constants {
                 data: Data::Own,
                 size: size_of::<Cover>() as u32,
+                offset: 0,
             };
             bound.stages[Stage::Pixel as usize].views[0] = address(Some(&from.shown));
             bound.targets[0] = address(Some(&to.target));

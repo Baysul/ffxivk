@@ -1,4 +1,4 @@
-//! `ID3D11DeviceContext`, the immediate one and [deferred](crate::deferred) ones.
+//! `ID3D11DeviceContext1`, the immediate one and [deferred](crate::deferred) ones.
 //!
 //! The engine draws through its queue, which does not come here; see [`crate::engine`]. What does come here are its uploads
 //! and queries, what it sets to a default state around the queue, and what plugins and callbacks draw.
@@ -34,7 +34,7 @@ use windows::{
     core::{BOOL, GUID, IUnknown, Interface, OutRef, Ref, Result, implement},
 };
 
-#[implement(ID3D11DeviceContext)]
+#[implement(ID3D11DeviceContext1)]
 pub struct ContextObject {
     /// `None` for the immediate context.
     deferred: Option<Deferred>,
@@ -238,6 +238,71 @@ macro_rules! stages {
             unsafe {
                 self.look(|bound| get(&bound.stages[Stage::$stage as usize].samplers, first, count, to));
             }
+        }
+    )*};
+}
+
+/// What D3D11.1 added to every shader stage: ranges of constant buffers.
+macro_rules! ranges {
+    ($($stage:ident: $set:ident $get:ident;)*) => {$(
+        fn $set(
+            &self,
+            first: u32,
+            count: u32,
+            from: *const Option<ID3D11Buffer>,
+            starts: *const u32,
+            lengths: *const u32,
+        ) {
+            if starts.is_null() != lengths.is_null() {
+                log::once("a range of constants without a start or without a length");
+                return;
+            }
+            // Without buffers, the slots become empty, and there is nothing to have a range of.
+            if starts.is_null() || from.is_null() {
+                // SAFETY: the caller has to give a pointer that is null, or to that many. The same holds for the others.
+                unsafe { self.change(|bound| bound.set_constants(Stage::$stage, first, count, from)) };
+                return;
+            }
+            // SAFETY: as above.
+            let range = |index| unsafe { [*starts.add(index), *lengths.add(index)] };
+            // SAFETY: as above.
+            unsafe {
+                self.change(|bound| {
+                    bound.set_constant_ranges(Stage::$stage, first, count, from, range)
+                });
+            }
+        }
+
+        fn $get(
+            &self,
+            first: u32,
+            count: u32,
+            to: OutRef<ID3D11Buffer>,
+            starts: *mut u32,
+            lengths: *mut u32,
+        ) {
+            // SAFETY: it is a pointer with another name, here to the first of several.
+            let to: *mut Option<ID3D11Buffer> = unsafe { std::mem::transmute(to) };
+            self.look(|bound| {
+                let stage = &bound.stages[Stage::$stage as usize];
+                for index in 0..count as usize {
+                    let slot = first as usize + index;
+                    // Nothing is of no size.
+                    let is_bound = stage.constants.get(slot).is_some_and(Option::is_some);
+                    let [start, length] = if is_bound { stage.ranges[slot] } else { [0; 2] };
+                    // SAFETY: the caller has to give pointers that are null, or to that many.
+                    unsafe {
+                        if !starts.is_null() {
+                            starts.add(index).write(start);
+                        }
+                        if !lengths.is_null() {
+                            lengths.add(index).write(length);
+                        }
+                    }
+                }
+                // SAFETY: as above.
+                unsafe { get(&stage.constants, first, count, to) };
+            });
         }
     )*};
 }
@@ -826,6 +891,8 @@ impl ID3D11DeviceContext_Impl for ContextObject_Impl {
         unsafe { put(to, D3D_PRIMITIVE_TOPOLOGY(topology as i32)) };
     }
 
+    // Else the vtable has a function that only jumps to this one, which looks like a hook to some.
+    #[inline(always)]
     fn OMSetRenderTargets(
         &self,
         count: u32,
@@ -1021,5 +1088,75 @@ impl ID3D11DeviceContext_Impl for ContextObject_Impl {
         let kept = keep(arguments.as_ref());
         let arguments = kept.address();
         self.dispatch(Groups::Indirect { arguments, offset }, kept);
+    }
+}
+
+impl ID3D11DeviceContext1_Impl for ContextObject_Impl {
+    /// The flags only promise something about what is overwritten.
+    fn CopySubresourceRegion1(
+        &self,
+        to: Ref<ID3D11Resource>,
+        to_part: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        from: Ref<ID3D11Resource>,
+        from_part: u32,
+        region: *const D3D11_BOX,
+        _: u32,
+    ) {
+        self.CopySubresourceRegion(to, to_part, x, y, z, from, from_part, region);
+    }
+
+    fn UpdateSubresource1(
+        &self,
+        resource: Ref<ID3D11Resource>,
+        part: u32,
+        to: *const D3D11_BOX,
+        data: *const c_void,
+        row_pitch: u32,
+        depth_pitch: u32,
+        _: u32,
+    ) {
+        self.UpdateSubresource(resource, part, to, data, row_pitch, depth_pitch);
+    }
+
+    /// Nobody may count on the contents after this, so they can stay.
+    fn DiscardResource(&self, _: Ref<ID3D11Resource>) {}
+
+    fn DiscardView(&self, _: Ref<ID3D11View>) {}
+
+    fn DiscardView1(&self, _: Ref<ID3D11View>, _: *const RECT, _: u32) {}
+
+    ranges! {
+        Vertex: VSSetConstantBuffers1 VSGetConstantBuffers1;
+        Hull: HSSetConstantBuffers1 HSGetConstantBuffers1;
+        Domain: DSSetConstantBuffers1 DSGetConstantBuffers1;
+        Geometry: GSSetConstantBuffers1 GSGetConstantBuffers1;
+        Pixel: PSSetConstantBuffers1 PSGetConstantBuffers1;
+        Compute: CSSetConstantBuffers1 CSGetConstantBuffers1;
+    }
+
+    fn SwapDeviceContextState(
+        &self,
+        _: Ref<ID3DDeviceContextState>,
+        previous: OutRef<ID3DDeviceContextState>,
+    ) {
+        log::once("SwapDeviceContextState");
+        // The caller cannot be told about a null pointer.
+        _ = previous.write(None);
+    }
+
+    fn ClearView(&self, view: Ref<ID3D11View>, color: *const f32, _: *const RECT, count: u32) {
+        let Some(view) = view.as_ref() else { return };
+        if count != 0 {
+            log::once("a clear of a part of a view");
+        } else if let Ok(target) = view.cast::<ID3D11RenderTargetView>() {
+            self.ClearRenderTargetView(Some(&target).into(), color);
+        } else if let Ok(unordered) = view.cast::<ID3D11UnorderedAccessView>() {
+            self.ClearUnorderedAccessViewFloat(Some(&unordered).into(), color);
+        } else {
+            log::once("a clear of another kind of view");
+        }
     }
 }

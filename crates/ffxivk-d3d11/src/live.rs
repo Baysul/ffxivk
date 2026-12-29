@@ -3,7 +3,7 @@
 use crate::{
     engine::ENGINE,
     immediate::Immediate,
-    log,
+    listener, log,
     objects::{Pointers, QueryObject},
     submit::Submitter,
     times::Part,
@@ -583,6 +583,8 @@ struct Queued {
     state: Option<MutexGuard<'static, State>>,
     context: *mut c_void,
     counter: *mut u32,
+    /// Whether somebody wants to know about targets.
+    has_listener: bool,
 }
 
 impl Queued {
@@ -628,6 +630,22 @@ impl Queued {
 
 impl Renderer for Queued {
     type Error = Box<dyn std::error::Error>;
+
+    fn targets(&mut self, bound: &Bound) -> Result<()> {
+        if !self.has_listener || live().problem().is_some() {
+            return Ok(());
+        }
+        let before = self.state.take().map(|state| state.builder.progress());
+        // SAFETY: the engine keeps the targets of its queue alive until the queue is done, and the state is not locked.
+        unsafe { listener::tell(bound) };
+        let state = self.state.insert(live().state());
+        state.immediate.follow_views(bound);
+        if before != Some(state.builder.progress()) {
+            // Whoever draws can change the game's memory, too.
+            state.builder.forget();
+        }
+        Ok(())
+    }
 
     fn draw(&mut self, bound: &Bound, draw: Draw) -> Result<()> {
         let state = self.state.get_or_insert_with(|| live().state());
@@ -675,8 +693,13 @@ impl Renderer for Queued {
 
     fn callback(&mut self, bound: &Bound, callback: &Callback) -> Result<()> {
         let state = self.state.get_or_insert_with(|| live().state());
-        // SAFETY: the engine keeps the targets of its queue alive until the queue is done.
-        unsafe { state.immediate.follow(bound) };
+        if self.has_listener {
+            // The targets are those that the engine really set last, which are others than in `bound` after a reset.
+            state.immediate.follow_views(bound);
+        } else {
+            // SAFETY: the engine keeps the targets of its queue alive until the queue is done.
+            unsafe { state.immediate.follow(bound) };
+        }
         self.leave(Address(ptr::from_ref(callback).addr() as u64));
         Ok(())
     }
@@ -727,6 +750,7 @@ pub unsafe extern "system" fn execute_commands(
         state: Some(state),
         context,
         counter,
+        has_listener: listener::is_there(),
     };
     let ran = follower.run(
         &MEMORY,

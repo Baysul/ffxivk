@@ -51,9 +51,11 @@ pub enum Data {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Constants {
     pub data: Data,
-    /// Bytes, unless it is a buffer, which counts as a whole. What a shader reads after them is up to us: the engine's
-    /// buffers are larger, and hold what was left there by others.
+    /// Bytes. Zero for a buffer that counts as a whole. What a shader reads after them is up to us: the engine's buffers are
+    /// larger, and hold what was left there by others.
     pub size: u32,
+    /// Where they start in a buffer that does not count as a whole.
+    pub offset: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,6 +150,11 @@ pub struct CopyPart {
 pub trait Renderer {
     type Error: From<Missing>;
 
+    /// The engine calls `OMSetRenderTargets` here, with the targets that are in `bound`. What draws comes with its targets
+    /// anyway, so this is only for somebody who listens.
+    fn targets(&mut self, _bound: &Bound) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn draw(&mut self, bound: &Bound, draw: Draw) -> Result<(), Self::Error>;
     fn dispatch(&mut self, bound: &Bound, groups: Groups) -> Result<(), Self::Error>;
     /// `view` is an `ID3D11RenderTargetView`.
@@ -286,6 +293,8 @@ pub struct Context {
     targets: Targets,
     /// The resources of the targets that D3D11 has bound, with that of the depth target at the end.
     target_owners: [Address; TARGETS + 1],
+    /// Whether the renderer does not know of these yet.
+    has_new_targets: bool,
     saved_targets: Targets,
     saves: u8,
     /// Whether the last thing that ran was a dispatch.
@@ -349,6 +358,7 @@ impl Context {
             constants: [Constants {
                 data: Data::Nothing,
                 size: 0,
+                offset: 0,
             }; CONSTANT_SLOTS],
             views: [Address(0); RESOURCE_SLOTS],
             samplers: [None; SAMPLER_SLOTS],
@@ -389,6 +399,7 @@ impl Context {
             blend_states: HashMap::new(),
             targets: NO_TARGETS,
             target_owners: [Address(0); TARGETS + 1],
+            has_new_targets: false,
             saved_targets: NO_TARGETS,
             saves: 0,
             computes: false,
@@ -435,8 +446,16 @@ impl Context {
         self.buffer_vtable = get(memory, pool.offset(BUFFER_VTABLE), "the constant pool")?;
         self.set_default_state(memory, queue.device);
         queue.run(memory, &mut |command| {
-            self.command(memory, queue.device, command, renderer)
+            self.command(memory, queue.device, command, renderer)?;
+            self.announce_targets(renderer)
         })
+    }
+
+    fn announce_targets<R: Renderer>(&mut self, renderer: &mut R) -> Result<(), R::Error> {
+        if std::mem::take(&mut self.has_new_targets) {
+            renderer.targets(&self.bound)?;
+        }
+        Ok(())
     }
 
     fn command<R: Renderer>(
@@ -619,6 +638,8 @@ impl Context {
         let count = self.targets.color_count();
         // Recordings can be without its views. Then nothing is bound until the first command that sets a target.
         _ = self.bind_targets(memory, count);
+        // The engine only writes them down, and D3D11 keeps those that it had.
+        self.has_new_targets = false;
         // Whatever these were can be gone.
         self.bound.streams = [Stream::default(); STREAMS];
         self.bound.index_buffer = Address(0);
@@ -791,6 +812,7 @@ impl Context {
         self.bound.targets = views;
         self.bound.target_count = count;
         self.target_owners = owners;
+        self.has_new_targets = true;
         for owner in owners {
             self.unbind_input(owner);
         }
@@ -978,12 +1000,13 @@ impl Context {
             *slot = if first == self.buffer_vtable {
                 Constants {
                     data: Data::Buffer(binding.source),
-                    size: 0,
+                    ..Constants::default()
                 }
             } else {
                 Constants {
                     data: Data::Memory(binding.source),
                     size: binding.size.min(MOST_REGISTERS) * 16,
+                    offset: 0,
                 }
             };
         }
@@ -1161,6 +1184,7 @@ impl Context {
             self.targets.colors = [Address(0); TARGETS];
             self.targets.depth = Address(0);
             self.bind_targets(memory, 0)?;
+            self.announce_targets(renderer)?;
         }
         self.set_stage(
             memory,
@@ -1361,6 +1385,7 @@ impl Context {
             self.bound.stages[Stage::Vertex as usize].constants[0] = Constants {
                 data: constants,
                 size: 32,
+                offset: 0,
             };
         }
         for stage in [Stage::Geometry, Stage::Hull, Stage::Domain] {
@@ -1626,6 +1651,7 @@ impl Context {
         let targets = std::mem::replace(&mut self.targets, copy.targets);
         self.bind_targets(memory, copy.color_count)?;
         self.set_viewport(copy.region, copy.offset, [0.0, 1.0]);
+        self.announce_targets(renderer)?;
         self.set_rasterizer(defaults::NO_CULLING);
         self.set_depth_state(copy.depth_state, copy.stencil_state);
         self.set_blend([defaults::BLEND; TARGETS], false);

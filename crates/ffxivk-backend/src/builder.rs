@@ -75,8 +75,8 @@ impl Room {
     /// Writes the descriptors that are missing.
     fn write(&mut self, device: &Device) -> Result<()> {
         let first = self.taken - self.unwritten.len() as u32;
-        // SAFETY: each range is a whole slice, which stays until the room is cleared, and so do the descriptors. Nobody
-        // else has them, and the GPU has not seen them yet.
+        // SAFETY: each range is a slice, which stays until the room is cleared, and so do the descriptors. Nobody else has
+        // them, and the GPU has not seen them yet.
         let written = unsafe { device.heaps.write_constants(first, &self.unwritten) };
         self.unwritten.clear();
         written
@@ -194,6 +194,11 @@ impl Builder {
     pub fn is_counting(&self) -> bool {
         let mut active = self.occlusion.active.iter();
         active.any(|query| query.strong_count() != 0)
+    }
+
+    /// This is another one after every draw and everything else that is built.
+    pub fn progress(&self) -> (u64, usize) {
+        (self.tracker.step(), self.frame.draws.len())
     }
 
     /// The game's memory can be different from now on.
@@ -416,6 +421,12 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
         let slice = room.memory.take(data.len() as u64, CONSTANT_ALIGNMENT)?;
         // SAFETY: the slice is new.
         unsafe { slice.write(data) };
+        self.show_constants(slice)
+    }
+
+    /// A descriptor for this frame. The slice has to stay as long.
+    fn show_constants(&mut self, slice: Slice) -> Result<u32> {
+        let room = &mut self.builder.rooms[self.builder.room];
         if room.taken == room.descriptors.end {
             return Err("a frame has too many constants".into());
         }
@@ -437,7 +448,23 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
                 if *buffer.is_written.get(self.turn) {
                     self.note_in_step(&buffer.uses, read)?;
                 }
-                buffer.constants(self.turn)
+                if constants.size == 0 {
+                    return buffer.constants(self.turn);
+                }
+                // What a shader reads after the end of the buffer is zero.
+                let slice = buffer.slice(self.turn);
+                let left = slice.size.saturating_sub(constants.offset.into());
+                if left == 0 {
+                    return self
+                        .builder
+                        .device
+                        .heaps
+                        .empty(vk::DescriptorType::UNIFORM_BUFFER);
+                }
+                self.show_constants(Slice {
+                    size: left.min(constants.size.into()),
+                    ..slice.after(constants.offset.into())
+                })
             }
             Data::Memory(address) if constants.size != 0 => {
                 let key = (address, constants.size);
