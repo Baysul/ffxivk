@@ -171,7 +171,8 @@ unsafe fn texture(
         }
         Ok(Body::Image(Arc::new(texture)))
     };
-    or_log(&format!("a texture {dimension:?} {words:?}"), make()).unwrap_or(Body::Nothing)
+    let made = make().inspect_err(|error| _ = live().is_loss(&**error));
+    or_log(&format!("a texture {dimension:?} {words:?}"), made).unwrap_or(Body::Nothing)
 }
 
 /// The dimension of a resource as views name it, with its format, mips and layers.
@@ -322,6 +323,7 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         // SAFETY: the caller has to give pointers that are valid, and as much data as the buffer is long.
         let (description, data) = unsafe {
             let description = *description.as_ref().ok_or(E_INVALIDARG)?;
@@ -336,8 +338,11 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         // SAFETY: the description only has 32-bit numbers.
         let made = live()
             .device
-            .create_buffer(unsafe { words(&description) }, data);
-        let made = or_log(&format!("a buffer {description:?}"), made).ok_or(E_INVALIDARG)?;
+            .create_buffer(unsafe { words(&description) }, data)
+            .inspect_err(|error| _ = live().is_loss(&**error));
+        let made = or_log(&format!("a buffer {description:?}"), made);
+        live().check()?;
+        let made = made.ok_or(E_INVALIDARG)?;
         let buffer = Arc::new(made);
         to.write(Some(
             BufferObject {
@@ -357,12 +362,14 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         // SAFETY: the caller has to give pointers that are valid. The description only has 32-bit numbers.
         unsafe {
             let mut description = *description.as_ref().ok_or(E_INVALIDARG)?;
             let is_staging = description.Usage == D3D11_USAGE_STAGING;
             let words = words::<8, _>(&description);
             let body = texture(Dimension::One, words, is_staging, data);
+            live().check()?;
             description.MipLevels = mips(&body, description.MipLevels);
             let mapped = Mapped::new(description.Usage);
             to.write(Some(
@@ -385,12 +392,14 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         // SAFETY: as above.
         unsafe {
             let mut description = *description.as_ref().ok_or(E_INVALIDARG)?;
             let is_staging = description.Usage == D3D11_USAGE_STAGING;
             let words = words::<11, _>(&description);
             let body = texture(Dimension::Two, words, is_staging, data);
+            live().check()?;
             description.MipLevels = mips(&body, description.MipLevels);
             let mapped = Mapped::new(description.Usage);
             to.write(Some(
@@ -413,12 +422,14 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         // SAFETY: as above.
         unsafe {
             let mut description = *description.as_ref().ok_or(E_INVALIDARG)?;
             let is_staging = description.Usage == D3D11_USAGE_STAGING;
             let words = words::<9, _>(&description);
             let body = texture(Dimension::Three, words, is_staging, data);
+            live().check()?;
             description.MipLevels = mips(&body, description.MipLevels);
             let mapped = Mapped::new(description.Usage);
             to.write(Some(
@@ -441,6 +452,7 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         let object = address(resource.as_ref());
         let resource = resource.ok()?;
         // SAFETY: the caller has to give pointers that are valid. The description only has 32-bit numbers.
@@ -459,14 +471,14 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
                 }
             })
         };
-        let view = or_log(
-            &format!("a view for shaders {words:?}"),
-            view(
-                object,
-                |buffer| live().device.create_buffer_view(buffer, &words),
-                |texture| live().device.create_resource_view(texture, &words),
-            ),
-        );
+        let made = view(
+            object,
+            |buffer| live().device.create_buffer_view(buffer, &words),
+            |texture| live().device.create_resource_view(texture, &words),
+        )
+        .inspect_err(|error| _ = live().is_loss(&**error));
+        let view = or_log(&format!("a view for shaders {words:?}"), made);
+        live().check()?;
         to.write(Some(
             ResourceViewObject {
                 view,
@@ -487,6 +499,7 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         let object = address(resource.as_ref());
         let resource = resource.ok()?;
         // SAFETY: as above.
@@ -499,14 +512,14 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
                 _ => [0, 5, 0, 0, whole.layers],
             })
         };
-        let view = or_log(
-            &format!("a view for shaders to write to {words:?}"),
-            view(
-                object,
-                |buffer| live().device.create_unordered_buffer_view(buffer, &words),
-                |texture| live().device.create_unordered_view(texture, &words),
-            ),
-        );
+        let made = view(
+            object,
+            |buffer| live().device.create_unordered_buffer_view(buffer, &words),
+            |texture| live().device.create_unordered_view(texture, &words),
+        )
+        .inspect_err(|error| _ = live().is_loss(&**error));
+        let view = or_log(&format!("a view for shaders to write to {words:?}"), made);
+        live().check()?;
         to.write(Some(
             UnorderedViewObject {
                 view,
@@ -527,6 +540,7 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         let object = address(resource.as_ref());
         let resource = resource.ok()?;
         // SAFETY: as above.
@@ -542,10 +556,13 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         let target = match unsafe { body(object) } {
             Some((Body::Image(texture), _)) => live().device.create_target(texture, &words),
             _ => Err("not a texture that can be drawn to".into()),
-        };
+        }
+        .inspect_err(|error| _ = live().is_loss(&**error));
+        let target = or_log(&format!("a target {words:?}"), target);
+        live().check()?;
         to.write(Some(
             TargetObject {
-                target: or_log(&format!("a target {words:?}"), target),
+                target,
                 resource: resource.clone(),
                 // SAFETY: as above.
                 description: unsafe { from_words(&words) },
@@ -563,6 +580,7 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         let object = address(resource.as_ref());
         let resource = resource.ok()?;
         // SAFETY: as above.
@@ -577,10 +595,13 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         let target = match unsafe { body(object) } {
             Some((Body::Image(texture), _)) => live().device.create_depth_target(texture, &words),
             _ => Err("not a texture that can be drawn to".into()),
-        };
+        }
+        .inspect_err(|error| _ = live().is_loss(&**error));
+        let target = or_log(&format!("a depth target {words:?}"), target);
+        live().check()?;
         to.write(Some(
             DepthTargetObject {
-                target: or_log(&format!("a depth target {words:?}"), target),
+                target,
                 resource: resource.clone(),
                 // SAFETY: as above.
                 description: unsafe { from_words(&words) },
@@ -635,13 +656,16 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         // SAFETY: the caller has to give a pointer that is valid. The description only has 32-bit numbers.
         let (description, sampler) = unsafe {
             let description = *description.as_ref().ok_or(E_INVALIDARG)?;
             let sampler = live().device.create_sampler(words(&description));
             (description, sampler)
         };
+        let sampler = sampler.inspect_err(|error| _ = live().is_loss(&**error));
         let sampler = or_log(&format!("a sampler {description:?}"), sampler);
+        live().check()?;
         let object = SamplerObject {
             description,
             sampler,
@@ -691,6 +715,7 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         // SAFETY: the caller has to give a pointer that is valid.
         let object = make_query(unsafe { description.as_ref() })?;
         let object: ID3D11Predicate = object;
@@ -705,6 +730,7 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         if to.is_null() {
             return Err(S_FALSE.into());
         }
+        live().check()?;
         // SAFETY: as above.
         to.write(Some(make_query(unsafe { description.as_ref() })?))
     }
@@ -1084,6 +1110,9 @@ impl IDXGIVkSwapChainFactory_Impl for DeviceObject_Impl {
         description: *const DXGI_SWAP_CHAIN_DESC1,
         to: *mut *mut c_void,
     ) -> HRESULT {
+        if let Some(problem) = live().problem() {
+            return problem;
+        }
         // SAFETY: DXGI gives valid pointers.
         let (description, surfaces) = unsafe {
             let Some(description) = description.as_ref().filter(|_| !to.is_null()) else {
@@ -1101,7 +1130,7 @@ impl IDXGIVkSwapChainFactory_Impl for DeviceObject_Impl {
             }
             Err(error) => {
                 log::write(format_args!("no swap chain: {error}"));
-                DXGI_ERROR_UNSUPPORTED
+                live().problem().unwrap_or(DXGI_ERROR_UNSUPPORTED)
             }
         }
     }

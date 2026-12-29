@@ -170,6 +170,17 @@ fn semaphore() -> Result<vk::Semaphore> {
     Ok(unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?)
 }
 
+#[derive(Debug)]
+struct IncompatibleFormat;
+
+impl std::fmt::Display for IncompatibleFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the window has no compatible format")
+    }
+}
+
+impl std::error::Error for IncompatibleFormat {}
+
 const fn is_srgb_format(format: vk::Format) -> bool {
     matches!(
         format,
@@ -344,7 +355,7 @@ impl Window {
                             && gpu.supports(format.format, features)
                     })
                 })
-                .ok_or("the window has no compatible format")?;
+                .ok_or(IncompatibleFormat)?;
             let modes = self
                 .surfaces
                 .get_physical_device_surface_present_modes(physical, surface)?;
@@ -460,6 +471,10 @@ impl Window {
         let next = match self.acquire(waits_for_screen) {
             Ok(next) => next,
             Err(error) if live().is_loss(&*error) || live().problem().is_some() => {
+                return Err(error);
+            }
+            Err(error) if error.is::<IncompatibleFormat>() => {
+                live().state().end_frame()?;
                 return Err(error);
             }
             Err(error) => {
@@ -673,6 +688,9 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
         };
         let description = at_least_one(description);
         let mut window = self.window();
+        if let Some(problem) = live().problem() {
+            return problem;
+        }
         match back_buffer(&description) {
             Ok(back_buffer) => {
                 window.back_buffer = back_buffer;
@@ -682,7 +700,7 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
             }
             Err(error) => {
                 log::write(format_args!("no back buffer: {error}"));
-                E_INVALIDARG
+                live().problem().unwrap_or(E_INVALIDARG)
             }
         }
     }
@@ -720,7 +738,12 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
         }
         if let Err(error) = self.window().present(interval != 0) {
             log::once(format_args!("a frame is not shown: {error}"));
-            live().is_loss(&*error);
+            if live().is_loss(&*error) {
+                return live().problem().unwrap_or(DXGI_ERROR_DEVICE_REMOVED);
+            }
+            if error.is::<IncompatibleFormat>() {
+                return DXGI_ERROR_UNSUPPORTED;
+            }
         }
         live().problem().unwrap_or(S_OK)
     }

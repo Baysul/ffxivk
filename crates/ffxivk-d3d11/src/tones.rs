@@ -296,10 +296,10 @@ impl Kept {
 
 /// Whether a draw replaces what it draws to, everywhere in its viewport.
 fn is_plain(bound: &Bound) -> bool {
-    /// The first target, and red, green and blue of its channels.
+    /// The first target, and all four RGBA channels so replay textures do not preserve stale alpha.
     const FIRST: usize = 2;
     const CHANNELS: usize = FIRST + 7;
-    const COLORS: u32 = 0b111;
+    const COLORS: u32 = 0b1111;
     /// Of the rasterizer's description, with what fills triangles.
     const FILL: usize = 0;
     const SOLID: u32 = 3;

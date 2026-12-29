@@ -339,10 +339,12 @@ impl ID3D11DeviceContext_Impl for ContextObject_Impl {
                 mapped.ok_or_else(|| "a deferred context cannot".into())
             } else if let Some(buffer) = buffer(object) {
                 let mut state = live().state();
+                live().check()?;
                 let is_dynamic = buffer.description.Usage == D3D11_USAGE_DYNAMIC;
                 let slice = match how {
                     D3D11_MAP_WRITE_DISCARD if is_dynamic => {
                         state.before_change(object);
+                        live().check()?;
                         buffer.buffer.renew(&mut state.turn)
                     }
                     D3D11_MAP_WRITE_NO_OVERWRITE if is_dynamic => buffer.buffer.slice(&state.turn),

@@ -145,6 +145,7 @@ pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
         has_queue: false,
         immediate: Immediate::new(default_blend),
         tones: Tones::default(),
+        failed_tones: false,
         has_ended_query: false,
     };
     let live = Live {
@@ -214,6 +215,8 @@ pub struct State {
     pub immediate: Immediate,
     /// Draws that wait for what comes after them.
     pub tones: Tones,
+    /// Whether deferred tone draws or their trailing copy failed earlier in this frame when flushed by another command.
+    pub failed_tones: bool,
     /// Whether a query ended that is not submitted yet.
     has_ended_query: bool,
 }
@@ -258,8 +261,8 @@ impl State {
         what: &str,
         work: impl FnOnce(&mut Building<'_, LiveMemory, Pointers>) -> Result<()>,
     ) -> Result<()> {
-        live().check()?;
-        let done = work(&mut self.building(what));
+        let mut building = self.building(what)?;
+        let done = work(&mut building);
         self.share();
         done?;
         live().check()?;
@@ -274,7 +277,9 @@ impl State {
         log::once(format_args!(
             "between tone mapping and the upscaler comes {what}"
         ));
-        std::mem::take(&mut self.tones).draw(self);
+        if !std::mem::take(&mut self.tones).draw(self) {
+            self.failed_tones = true;
+        }
     }
 
     /// Has to run before a buffer gets new contents, for draws that still need the old ones.
@@ -284,10 +289,17 @@ impl State {
         }
     }
 
-    /// Goes on with the frame, for `what`.
-    fn building(&mut self, what: &str) -> Building<'_, LiveMemory, Pointers> {
+    fn prepare(&mut self, what: &str) -> Result<()> {
+        live().check()?;
         self.finish_tones(what);
-        self.builder.with(&mut self.turn, &MEMORY, &POINTERS)
+        live().check()?;
+        Ok(())
+    }
+
+    /// Goes on with the frame, for `what`.
+    fn building(&mut self, what: &str) -> Result<Building<'_, LiveMemory, Pointers>> {
+        self.prepare(what)?;
+        Ok(self.builder.with(&mut self.turn, &MEMORY, &POINTERS))
     }
 
     /// Lets another thread record what there is, once that is enough for it.
@@ -318,9 +330,7 @@ impl State {
         textures: [&Arc<Texture>; 4],
         record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
     ) -> Result<()> {
-        live().check()?;
-        let mut building = self.building("somebody else");
-        live().check()?;
+        let mut building = self.building("somebody else")?;
         building.hand_over(textures.map(|texture| &**texture))?;
         let frame = self.builder.take();
         // SAFETY: as in `share`, and the caller guarantees the rest.
@@ -328,7 +338,9 @@ impl State {
             let recorded = frame.and_then(|frame| self.submitter.record(frame));
             // What comes later counts on what is gone.
             recorded.inspect_err(|error| live().lose(&**error))?;
-            self.submitter.record_now(record)
+            self.submitter
+                .record_now(record)
+                .inspect_err(|error| _ = live().is_loss(&**error))
         }
     }
 
@@ -399,6 +411,7 @@ impl State {
     pub fn next_frame(&mut self) -> Result<()> {
         self.submitter.times.frame();
         self.has_queue = false;
+        self.failed_tones = false;
         let count = self.frames.len();
         let latency = live().latency.load(Ordering::Relaxed).clamp(1, count);
         // For the longest one, the wait for the room is enough.
@@ -416,52 +429,30 @@ impl State {
 
     /// Draws with what is bound on the immediate context.
     pub fn draw(&mut self, draw: Draw, first_instance: u32) {
-        if live().problem().is_some() {
-            return;
+        if self.prepare("a draw outside of the queue").is_ok() {
+            let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
+            draw_bound(building, &self.immediate, draw, first_instance);
         }
-        self.finish_tones("a draw outside of the queue");
-        if live().problem().is_some() {
-            return;
-        }
-        let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
-        draw_bound(building, &self.immediate, draw, first_instance);
     }
 
     /// Draws with what was bound on another context.
     pub fn draw_with(&mut self, bound: &Immediate, draw: Draw, first_instance: u32) {
-        if live().problem().is_some() {
-            return;
+        if let Ok(building) = self.building("a draw outside of the queue") {
+            draw_bound(building, bound, draw, first_instance);
         }
-        self.finish_tones("a draw outside of the queue");
-        if live().problem().is_some() {
-            return;
-        }
-        let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
-        draw_bound(building, bound, draw, first_instance);
     }
 
     pub fn dispatch(&mut self, groups: Groups) {
-        if live().problem().is_some() {
-            return;
+        if self.prepare("a dispatch outside of the queue").is_ok() {
+            let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
+            dispatch_bound(building, &self.immediate, groups);
         }
-        self.finish_tones("a dispatch outside of the queue");
-        if live().problem().is_some() {
-            return;
-        }
-        let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
-        dispatch_bound(building, &self.immediate, groups);
     }
 
     pub fn dispatch_with(&mut self, bound: &Immediate, groups: Groups) {
-        if live().problem().is_some() {
-            return;
+        if let Ok(building) = self.building("a dispatch outside of the queue") {
+            dispatch_bound(building, bound, groups);
         }
-        self.finish_tones("a dispatch outside of the queue");
-        if live().problem().is_some() {
-            return;
-        }
-        let building = self.builder.with(&mut self.turn, &MEMORY, &POINTERS);
-        dispatch_bound(building, bound, groups);
     }
 
     pub fn begin(&mut self, object: &QueryObject) {

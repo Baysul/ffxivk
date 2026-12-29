@@ -275,6 +275,13 @@ impl Upscaling {
         }
         let mut state = live().state();
         let tones = std::mem::take(&mut state.tones);
+        if std::mem::take(&mut state.failed_tones) {
+            self.forget();
+            if !tones.is_empty() {
+                _ = tones.draw(&mut state);
+            }
+            return Err("tone mapping is left out".into());
+        }
         if let Some(early) = self.early.take() {
             let mut has_original = true;
             match self.run_early(early, &mut state, &tones, frame, &mut has_original) {
@@ -286,6 +293,7 @@ impl Upscaling {
             }
             live().check()?;
         } else if !tones.draw(&mut state) {
+            self.forget();
             return Err("tone mapping is left out".into());
         }
         self.late
