@@ -32,6 +32,7 @@ use ffxivk_gpu::{
     heap::Heaps,
     light::Converter,
     pool::{BufferPiece, BufferPool, Image, ImagePool},
+    triangles,
 };
 use ffxivk_shaders::Compiler;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -456,6 +457,14 @@ impl Device {
     /// Drops something once the GPU is done with the frame that is being made.
     pub fn discard_later(&self, thing: impl Any + Send) {
         self.discard([Garbage::Other(Box::new(thing))]);
+    }
+
+    /// Draws flat triangles to pictures in this format, with a texture that [`Building::number`] names. Whoever has it drops it
+    /// with [`Self::discard_later`].
+    ///
+    /// [`Building::number`]: crate::builder::Building::number
+    pub fn painter(&self, format: vk::Format) -> Result<triangles::Painter> {
+        triangles::Painter::new(self.gpu, self.heaps.strides(), format)
     }
 
     /// How many bytes there are for buffers and textures in the GPU's memory, and for buffers in the CPU's.

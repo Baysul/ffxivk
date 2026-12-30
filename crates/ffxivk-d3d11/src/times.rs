@@ -5,7 +5,7 @@
 //! An average hides what makes a game feel rough, so there is also the 1 % low: the rate of the slowest 1 % of the frames. While
 //! somebody measures, the log has the time of each frame, so that they can work it out for longer than a line.
 
-use crate::{control, log, screen::seen};
+use crate::{control, log, overlay::numbers, screen::seen};
 use ffxivk_backend::{Device, device::FRAMES, pipelines::take_waits};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,8 @@ impl Times {
         let took = self.last.elapsed();
         self.last = Instant::now();
         let current = std::mem::take(&mut self.current);
+        let busy = [Part::Build, Part::Record, Part::Submit].map(|part| current[part as usize]);
+        numbers::frame(took, busy.iter().sum());
         if let Some(wanted) = control::next() {
             wanted.choose_engine();
             wanted.choose_pacing();

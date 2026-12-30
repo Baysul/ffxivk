@@ -3,8 +3,14 @@
 //! The rest of `ProcessCommands` stays as it is: it uploads, measures time and takes screenshots, all through our D3D11
 //! objects. The engine's own version of the function stays usable, too, for the commands that we leave to it.
 
-use crate::{live, log};
-use ffxivk_cmd_ir::{CommandEntry, object::ShaderBuffer};
+use crate::{
+    live::{self, MEMORY},
+    log,
+};
+use ffxivk_cmd_ir::{
+    Address, CommandEntry, Memory as _,
+    object::{ShaderBuffer, SwapChain},
+};
 use ffxivk_core::{
     program::{CALL, Program, Result, Searched},
     targets::{
@@ -12,6 +18,7 @@ use ffxivk_core::{
     },
 };
 use std::{ffi::c_void, sync::OnceLock};
+use windows::{Win32::Graphics::Dxgi::IDXGISwapChain, core::Interface};
 
 /// `ImmediateContext::ExecuteCommands`: the context, the number of the list, a counter of commands, the list and its
 /// length.
@@ -67,6 +74,23 @@ impl Engine {
             },
             call,
         })
+    }
+
+    /// The swap chain of the game's window, once the engine has one.
+    ///
+    /// # Safety
+    /// The engine is drawing or showing a frame, on this thread.
+    pub unsafe fn swap_chain(&self) -> ffxivk_backend::Result<IDXGISwapChain> {
+        // SAFETY: the engine keeps its device and its swap chain for as long as it draws.
+        unsafe {
+            let place = Address(self.device.read()).offset(ffxivk_cmd_ir::device::SWAP_CHAIN);
+            let swap_chain: Option<Address> = MEMORY.value(place);
+            let place = swap_chain.ok_or("no swap chain")?.offset(SwapChain::DXGI);
+            let raw: Option<Address> = MEMORY.value(place);
+            let raw = raw.ok_or("no swap chain")?.0 as *mut c_void;
+            let swap_chain = IDXGISwapChain::from_raw_borrowed(&raw).ok_or("no swap chain")?;
+            Ok(swap_chain.clone())
+        }
     }
 
     /// Leads the call to us.

@@ -4,10 +4,12 @@
 
 use crate::{
     log,
+    overlay::numbers,
     times::{Part, Times},
 };
 use ash::{TaggedStructure as _, vk};
 use ffxivk_backend::{Device, Frame, Result, record::Recorder};
+use ffxivk_gpu::gpu::Gpu;
 use std::{
     collections::VecDeque,
     sync::{
@@ -102,6 +104,62 @@ fn work(device: &'static Device, jobs: &Mutex<Receiver<Job>>) {
     }
 }
 
+/// How long the GPU works on each submission, while somebody looks at the display. The whole measurement of
+/// [`GpuTimes`](ffxivk_backend::gpu_times::GpuTimes) would be too much for that.
+struct Spans {
+    pool: vk::QueryPool,
+    /// The first of the two queries of each span that nobody uses.
+    idle: Vec<u32>,
+}
+
+impl Spans {
+    /// More submissions than are ever under way.
+    const MOST: u32 = 64;
+
+    fn new(gpu: &Gpu) -> Result<Self> {
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2 * Self::MOST);
+        // SAFETY: the info is complete.
+        let pool = unsafe { gpu.device().create_query_pool(&info, None) }?;
+        Ok(Self {
+            pool,
+            idle: (0..Self::MOST).map(|number| 2 * number).collect(),
+        })
+    }
+
+    /// Two queries that can be written.
+    fn take(&mut self, gpu: &Gpu) -> Option<u32> {
+        let first = self.idle.pop()?;
+        // SAFETY: the GPU is done with them.
+        unsafe { gpu.device().reset_query_pool(self.pool, first, 2) };
+        Some(first)
+    }
+
+    /// The GPU is done with everything that wrote these.
+    fn give_back(&mut self, gpu: &Gpu, first: u32) {
+        let mut times = [0_u64; 2];
+        // SAFETY: both queries are in the pool. Without waiting, this fails if the GPU never got there.
+        let known = unsafe {
+            let flags = vk::QueryResultFlags::TYPE_64;
+            gpu.device()
+                .get_query_pool_results(self.pool, first, &mut times, flags)
+        };
+        if known.is_ok() {
+            numbers::gpu(gpu.nanoseconds(times[1].saturating_sub(times[0])));
+        }
+        self.idle.push(first);
+    }
+}
+
+/// Parts of a frame that the GPU got together.
+struct Submitted {
+    number: u64,
+    commands: Vec<Commands>,
+    /// The first query of its [`Spans`].
+    span: Option<u32>,
+}
+
 pub struct Submitter {
     device: &'static Device,
     /// Counts what the GPU has finished, by the number that [`Self::submit`] returns.
@@ -111,8 +169,9 @@ pub struct Submitter {
     /// The parts since the last submission, in order.
     recording: Vec<Recording>,
     /// What the GPU is working on, in order.
-    busy: VecDeque<(u64, Vec<Commands>)>,
+    busy: VecDeque<Submitted>,
     idle: Vec<Commands>,
+    spans: Spans,
     pub times: Times,
 }
 
@@ -140,6 +199,7 @@ impl Submitter {
             recording: Vec::new(),
             busy: VecDeque::new(),
             idle: Vec::new(),
+            spans: Spans::new(device.gpu)?,
             times: Times::new(device),
         })
     }
@@ -228,21 +288,37 @@ impl Submitter {
         Ok(())
     }
 
-    /// Records what goes in front of the frame and what comes at its end. Returns its number, too.
+    /// Records what goes in front of the frame and what comes at its end. Returns its number, too. `span` is the first of the
+    /// queries that say how long all of it takes.
     ///
     /// # Safety
     /// As for [`Self::submit`].
     unsafe fn record_ends(
         &mut self,
         frame: &Frame,
+        span: Option<u32>,
         last: impl FnOnce(vk::CommandBuffer) -> Result<()>,
     ) -> Result<(u64, Commands, Commands)> {
         let (first, end) = (self.commands()?, self.commands()?);
         let device = self.device;
+        let pool = self.spans.pool;
+        let write = |commands, query: Option<u32>| {
+            if let Some(query) = query {
+                let stages = vk::PipelineStageFlags2::ALL_COMMANDS;
+                // SAFETY: the query was reset, and only this writes it.
+                unsafe {
+                    device
+                        .gpu
+                        .device()
+                        .cmd_write_timestamp2(commands, stages, pool, query);
+                };
+            }
+        };
         let mut number = 0;
         // SAFETY: nobody else has the command buffers, and the caller guarantees what goes into them.
         unsafe {
             first.record(device, |commands| {
+                write(commands, span);
                 number = device.end_frame(commands);
                 Ok(())
             })?;
@@ -257,6 +333,7 @@ impl Submitter {
                     .dst_access_mask(vk::AccessFlags2::HOST_READ)];
                 let info = vk::DependencyInfo::default().memory_barriers(&barrier);
                 device.gpu.device().cmd_pipeline_barrier2(commands, &info);
+                write(commands, span.map(|first| first + 1));
                 Ok(())
             })?;
         }
@@ -276,8 +353,13 @@ impl Submitter {
         signals: &[vk::SemaphoreSubmitInfo<'_>],
     ) -> Result<u64> {
         let start = Instant::now();
+        let span = if numbers::is_wanted() {
+            self.spans.take(self.device.gpu)
+        } else {
+            None
+        };
         // SAFETY: the caller guarantees it.
-        let ends = unsafe { self.record_ends(frame, last) };
+        let ends = unsafe { self.record_ends(frame, span, last) };
         // Whatever went wrong, the threads have to be done before anybody else uses what they use.
         let middle = std::mem::take(&mut self.recording);
         let done: Vec<_> = middle.iter().map(|part| part.done.wait().clone()).collect();
@@ -311,7 +393,11 @@ impl Submitter {
                 .queue_submit2(*gpu.queue(), &submit, vk::Fence::null())
         }?;
         self.times.add(Part::Submit, start);
-        self.busy.push_back((number, all));
+        self.busy.push_back(Submitted {
+            number,
+            commands: all,
+            span,
+        });
         Ok(number)
     }
 
@@ -338,8 +424,11 @@ impl Submitter {
         }
         // SAFETY: as above.
         self.finished = unsafe { device.get_semaphore_counter_value(self.timeline) }?;
-        while let Some((_, commands)) = self.busy.pop_front_if(|(busy, _)| *busy <= self.finished) {
-            self.idle.extend(commands);
+        while let Some(done) = self.busy.pop_front_if(|busy| busy.number <= self.finished) {
+            self.idle.extend(done.commands);
+            if let Some(span) = done.span {
+                self.spans.give_back(self.device.gpu, span);
+            }
         }
         // SAFETY: the GPU just said that it is done.
         unsafe { self.device.finished(self.finished) };

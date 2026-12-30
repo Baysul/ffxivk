@@ -7,6 +7,7 @@
 #![cfg(windows)]
 
 mod between;
+mod choices;
 mod context;
 mod control;
 mod deferred;
@@ -22,6 +23,7 @@ mod listing;
 mod live;
 mod log;
 mod objects;
+mod overlay;
 mod pacing;
 mod pictures;
 mod present;
@@ -149,7 +151,10 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
             Err(error) => log::write(format_args!("lists of DLLs are not all faster: {error}")),
         }
     }
-    pacing::turn(pacing::is_wanted());
+    overlay::upscaling::find(&program);
+    choices::load();
+    // Before the first frame, everything becomes what the player chose.
+    control::choose_again();
     reshade::load();
     if let Err(error) = control::start() {
         log::write(format_args!("nothing can be changed from outside: {error}"));

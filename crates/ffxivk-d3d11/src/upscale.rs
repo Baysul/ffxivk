@@ -143,6 +143,11 @@ unsafe extern "system" fn destroy_view_later(
 }
 
 impl Fsr {
+    /// Whether somebody wants the library to be loaded.
+    pub fn is_wanted() -> bool {
+        std::env::var("FFXIVK_FSR").is_ok_and(|wanted| !["", "0", "off"].contains(&&*wanted))
+    }
+
     /// Loads the library if `FFXIVK_FSR` is there. It is `on` for the newest version that the library has for this GPU, or
     /// the name of another one.
     pub fn load() -> Result<Self> {

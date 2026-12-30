@@ -4,12 +4,14 @@
 //! full screen, and asks the device for something that shows images; see [`crate::interfaces`].
 
 use crate::{
-    between, device,
+    between::{self, Between},
+    device,
     display::{AHEAD, BRIEF, Display, Frame, Image, PATIENCE, Place, SEMAPHORES, Shown},
     interfaces::{IDXGIVkSurfaceFactory, IDXGIVkSwapChain, IDXGIVkSwapChain_Impl},
     live::{BackBuffer, State, live},
     log,
     objects::{Body, address, body},
+    overlay::{self, Canvas, Facts, Overlay, numbers},
     pacing::Pacer,
     pictures::Pictures,
     reshade,
@@ -18,7 +20,10 @@ use crate::{
 };
 use ash::{khr, vk};
 use ffxivk_backend::Result;
-use ffxivk_gpu::gpu::{LAYOUT, QUEUE_FAMILY};
+use ffxivk_gpu::{
+    gpu::{LAYOUT, QUEUE_FAMILY},
+    triangles::Onto,
+};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -65,6 +70,31 @@ struct Window {
     is_main: bool,
     /// When the game began with the last frame.
     last: Option<Instant>,
+    /// Only there once somebody wanted to see it, in the game's window.
+    overlay: Option<Overlay>,
+}
+
+/// What images have to be made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wants {
+    /// The game wants its frames in time with the screen, which is not always possible.
+    waits_for_screen: bool,
+    /// There can be another frame in between.
+    is_doubled: bool,
+    /// Something is drawn over the finished frame. Without it, frames are only copied.
+    has_overlay: bool,
+}
+
+impl Wants {
+    /// Whether images that were made for others are good for these, too. New ones only for the end of an overlay would be a
+    /// break for nothing.
+    fn suits(self, made: Self) -> bool {
+        let has_overlay = self.has_overlay || made.has_overlay;
+        Self {
+            has_overlay,
+            ..self
+        } == made
+    }
 }
 
 // SAFETY: DXVK's factory only holds the window's handle and counts its references atomically. The lock lets one thread at a
@@ -77,9 +107,13 @@ struct Chain {
     chain: vk::SwapchainKHR,
     extent: vk::Extent2D,
     transform: vk::SurfaceTransformFlagBitsKHR,
-    /// What the game asked for, which is not always possible.
-    waits_for_screen: bool,
+    wants: Wants,
+    /// We decide when frames are shown, and not the screen.
+    is_paced: bool,
     images: Vec<vk::Image>,
+    format: vk::Format,
+    /// For the overlay. Empty if nobody wants one, or if the window's images do not allow it.
+    views: Vec<vk::ImageView>,
     /// Signalled when the image is ready to be shown. One for each.
     drawn: Vec<vk::Semaphore>,
     /// Signalled when an image can be drawn to.
@@ -167,6 +201,7 @@ impl Presenter {
             pictures: Pictures::new(),
             is_main: !HAS_MAIN.swap(true, Ordering::Relaxed),
             last: None,
+            overlay: None,
         };
         Ok(Self {
             adapter,
@@ -268,6 +303,9 @@ impl Window {
     unsafe fn destroy(&self, chain: Chain) {
         // SAFETY: the caller guarantees it.
         unsafe {
+            for view in chain.views {
+                live().device.gpu.device().destroy_image_view(view, None);
+            }
             self.swap_chains.destroy_swapchain(chain.chain, None);
             for semaphore in chain.drawn.into_iter().chain(chain.acquired) {
                 live()
@@ -319,7 +357,7 @@ impl Window {
     }
 
     /// Makes images for the window as it is now. There are none while it has no size.
-    fn make_chain(&mut self, waits_for_screen: bool) -> Result<()> {
+    fn make_chain(&mut self, wants: Wants) -> Result<()> {
         self.drop_chain();
         if self.is_stuck {
             return Err("the window's old images are still there".into());
@@ -329,7 +367,7 @@ impl Window {
             // SAFETY: DXGI gave the factory for the window of this swap chain.
             self.surface = unsafe { new_surface(&self.factory) }?;
         }
-        let made = self.new_chain(waits_for_screen);
+        let made = self.new_chain(wants);
         if let Err(error) = &made
             && error.downcast_ref() == Some(&vk::Result::ERROR_SURFACE_LOST_KHR)
         {
@@ -339,7 +377,7 @@ impl Window {
         Ok(())
     }
 
-    fn new_chain(&self, waits_for_screen: bool) -> Result<Option<Chain>> {
+    fn new_chain(&self, wants: Wants) -> Result<Option<Chain>> {
         let gpu = live().device.gpu;
         // SAFETY: the surface and the device are alive.
         unsafe {
@@ -359,9 +397,17 @@ impl Window {
             if extent.width == 0 || extent.height == 0 {
                 return Ok(None);
             }
-            let usage = vk::ImageUsageFlags::TRANSFER_DST;
+            let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
             if !limits.supported_usage_flags.contains(usage) {
                 return Err("nothing can be copied to this window".into());
+            }
+            if wants.has_overlay {
+                let drawn = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+                if limits.supported_usage_flags.contains(drawn) {
+                    usage |= drawn;
+                } else {
+                    log::once("nothing can be drawn to this window, so there is no overlay");
+                }
             }
             // The game's picture has no holes, whatever its alpha says.
             use vk::CompositeAlphaFlagBitsKHR as Alpha;
@@ -410,7 +456,7 @@ impl Window {
             let modes = self
                 .surfaces
                 .get_physical_device_surface_present_modes(physical, surface)?;
-            let mode = if waits_for_screen {
+            let mode = if wants.waits_for_screen {
                 vk::PresentModeKHR::FIFO
             } else {
                 [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
@@ -478,14 +524,18 @@ impl Window {
                 chain,
                 extent,
                 transform: limits.current_transform,
-                waits_for_screen,
+                wants,
+                is_paced,
                 images: Vec::new(),
+                format: format.format,
+                views: Vec::new(),
                 drawn: Vec::new(),
                 acquired: Vec::new(),
                 per_frame,
                 ready: VecDeque::new(),
             };
-            let filled = self.fill(&mut made).and_then(|()| {
+            let is_drawn_to = usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+            let filled = self.fill(&mut made, is_drawn_to).and_then(|()| {
                 Ok(Display::start(Shown {
                     swap_chains: self.swap_chains.clone(),
                     chain,
@@ -497,6 +547,7 @@ impl Window {
                     ahead: 0,
                     waiting: VecDeque::new(),
                     fits: true,
+                    is_main: self.is_main,
                 })?)
             });
             match filled {
@@ -518,7 +569,7 @@ impl Window {
     }
 
     /// Gets the images of a new swap chain.
-    fn fill(&self, chain: &mut Chain) -> Result<()> {
+    fn fill(&self, chain: &mut Chain, is_drawn_to: bool) -> Result<()> {
         // SAFETY: the swap chain is alive.
         chain.images = unsafe { self.swap_chains.get_swapchain_images(chain.chain) }?;
         for _ in &chain.images {
@@ -527,14 +578,27 @@ impl Window {
         for _ in 0..SEMAPHORES * chain.per_frame {
             chain.acquired.push(semaphore()?);
         }
+        for image in chain.images.iter().filter(|_| is_drawn_to) {
+            let info = vk::ImageViewCreateInfo::default()
+                .image(*image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(chain.format)
+                .subresource_range(WHOLE);
+            // SAFETY: the image is one of a swap chain that allows this, in this format.
+            let view = unsafe {
+                let device = live().device.gpu.device();
+                device.create_image_view(&info, None)
+            };
+            chain.views.push(view?);
+        }
         Ok(())
     }
 
     /// The next images, as many as there are now, but not more than this. All of them are of the same swap chain.
-    fn images(&mut self, count: usize, waits_for_screen: bool) -> Result<Vec<Image>> {
-        let suits = |chain: &Chain| chain.waits_for_screen == waits_for_screen;
+    fn images(&mut self, count: usize, wants: Wants) -> Result<Vec<Image>> {
+        let suits = |chain: &Chain| wants.suits(chain.wants);
         if !self.chain.as_ref().is_some_and(suits) {
-            self.make_chain(waits_for_screen)?;
+            self.make_chain(wants)?;
         }
         // A window can change its size again and again, but not that quickly.
         const TRIES: usize = 3;
@@ -553,10 +617,10 @@ impl Window {
                     }
                     return Ok(chain.ready.drain(..count).collect());
                 }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.make_chain(waits_for_screen)?,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.make_chain(wants)?,
                 Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
                     self.drop_surface();
-                    self.make_chain(waits_for_screen)?;
+                    self.make_chain(wants)?;
                 }
                 // The next frame gets new images.
                 Err(error) => {
@@ -606,7 +670,15 @@ impl Window {
         // ones use what it leaves behind.
         // SAFETY: this adds no commands.
         unsafe { state.submit(|_| Ok(()), &[], &[]) }?;
+        let wants = Wants {
+            waits_for_screen,
+            is_doubled: self.is_main && state.between.is_some(),
+            has_overlay: self.is_main && overlay::is_visible(),
+        };
         drop(state);
+        if self.is_main {
+            numbers::turn(wants.has_overlay);
+        }
         // What the images are made from, in order, and when the game began with it.
         let between = between.filter(|_| begun_between.is_some());
         let mut sources: Vec<_> = between
@@ -615,7 +687,7 @@ impl Window {
             .chain([(texture.image(), begun)])
             .collect();
         let start = Instant::now();
-        let images = match self.images(sources.len(), waits_for_screen) {
+        let images = match self.images(sources.len(), wants) {
             Ok(images) => images,
             Err(error) if live().is_loss(&*error) || live().problem().is_some() => {
                 return Err(error);
@@ -636,6 +708,27 @@ impl Window {
         };
         // If there is only one image, it is for the frame itself.
         sources.drain(..sources.len() - images.len());
+        let start = Instant::now();
+        let overlay = if wants.has_overlay && !chain.views.is_empty() {
+            let canvas = Canvas {
+                extent: chain.extent,
+                format: chain.format,
+                is_srgb: is_srgb_format(chain.format),
+            };
+            let facts = Facts {
+                has_generation: state.between.is_some() || state.parked.is_some(),
+                wants_generation: Between::is_wanted().0,
+                has_reshade: reshade::is_there(),
+                wants_reshade: reshade::is_wanted(),
+                waits_for_screen: !chain.is_paced,
+            };
+            let overlay = self.overlay.get_or_insert_with(Overlay::new);
+            let drawing = overlay.paint(&mut state, canvas, facts, images.len() > 1);
+            drawing.map(|drawing| (&*overlay, drawing))
+        } else {
+            None
+        };
+        state.submitter.times.add(Part::Build, start);
         let from = vk::Extent2D {
             width: self.description.Width,
             height: self.description.Height,
@@ -643,9 +736,27 @@ impl Window {
         let record = |commands| {
             for ((source, _), image) in sources.iter().zip(&images) {
                 let to = chain.images[image.index];
-                // SAFETY: both images are alive, and nobody else uses the one of the window until it is shown.
-                unsafe { blit(commands, (*source, from), (to, chain.extent)) };
+                // SAFETY: both images are alive, and nobody else uses the one of the window until it is shown. The drawing is
+                // for this frame, and the view for this image.
+                unsafe {
+                    blit(commands, (*source, from), (to, chain.extent));
+                    let mut now = COPIED;
+                    if let Some((overlay, drawing)) = &overlay {
+                        transition(commands, to, now, DRAWN);
+                        now = DRAWN;
+                        let onto = Onto {
+                            view: chain.views[image.index],
+                            layout: DRAWN.0,
+                            extent: chain.extent,
+                        };
+                        overlay.record(commands, onto, drawing);
+                    }
+                    transition(commands, to, now, SHOWN);
+                }
             }
+            // The next frame draws to the back buffer again.
+            // SAFETY: the command buffer is recording.
+            unsafe { live().device.gpu.full_barrier(commands) };
             Ok(())
         };
         let waits: Vec<_> = images
@@ -690,7 +801,64 @@ impl Window {
     }
 }
 
-/// Copies the back buffer to an image of the window, whose size can differ for a moment.
+/// All of an image.
+const WHOLE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// What an image of the window is used for: its layout, who uses it, and how.
+type Stand = (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2);
+
+/// Nobody needs what was there. The stage is the one that waits for the image.
+const NEW: Stand = (
+    vk::ImageLayout::UNDEFINED,
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::NONE,
+);
+const COPIED: Stand = (
+    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::TRANSFER_WRITE,
+);
+const DRAWN: Stand = (
+    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw(),
+    ),
+);
+const SHOWN: Stand = (
+    vk::ImageLayout::PRESENT_SRC_KHR,
+    vk::PipelineStageFlags2::NONE,
+    vk::AccessFlags2::NONE,
+);
+
+/// Lets an image of the window be used for something else.
+///
+/// # Safety
+/// The command buffer is recording, outside of rendering, and the image is alive and used like that now.
+unsafe fn transition(commands: vk::CommandBuffer, image: vk::Image, from: Stand, to: Stand) {
+    let barrier = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(from.1)
+        .src_access_mask(from.2)
+        .dst_stage_mask(to.1)
+        .dst_access_mask(to.2)
+        .old_layout(from.0)
+        .new_layout(to.0)
+        .image(image)
+        .subresource_range(WHOLE)];
+    let info = vk::DependencyInfo::default().image_memory_barriers(&barrier);
+    let device = live().device.gpu.device();
+    // SAFETY: the caller guarantees it.
+    unsafe { device.cmd_pipeline_barrier2(commands, &info) };
+}
+
+/// Copies the back buffer to an image of the window, whose size can differ for a moment. The image is [`COPIED`] then.
 ///
 /// # Safety
 /// The command buffer is recording, outside of rendering, and both images are alive.
@@ -706,24 +874,6 @@ unsafe fn blit(
         base_array_layer: 0,
         layer_count: 1,
     };
-    let transition = |old, new, stage, access| {
-        vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(stage)
-            .dst_access_mask(access)
-            .old_layout(old)
-            .new_layout(new)
-            .image(to.0)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-    };
-    const TARGET: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
     let corners = |extent: vk::Extent2D| {
         let end = vk::Offset3D {
             x: extent.width as i32,
@@ -742,36 +892,18 @@ unsafe fn blit(
     } else {
         vk::Filter::LINEAR
     };
-    // SAFETY: the caller guarantees the command buffer and the images. The stage of the first transition is the one that
-    // waits for the image.
+    // SAFETY: the caller guarantees the command buffer and the images.
     unsafe {
         gpu.full_barrier(commands);
-        let first = [transition(
-            vk::ImageLayout::UNDEFINED,
-            TARGET,
-            vk::PipelineStageFlags2::ALL_TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        )];
-        let info = vk::DependencyInfo::default().image_memory_barriers(&first);
-        gpu.device().cmd_pipeline_barrier2(commands, &info);
+        transition(commands, to.0, NEW, COPIED);
         let info = vk::BlitImageInfo2::default()
             .src_image(from.0)
             .src_image_layout(LAYOUT)
             .dst_image(to.0)
-            .dst_image_layout(TARGET)
+            .dst_image_layout(COPIED.0)
             .regions(&region)
             .filter(filter);
         gpu.device().cmd_blit_image2(commands, &info);
-        let last = [transition(
-            TARGET,
-            vk::ImageLayout::PRESENT_SRC_KHR,
-            vk::PipelineStageFlags2::NONE,
-            vk::AccessFlags2::NONE,
-        )];
-        let info = vk::DependencyInfo::default().image_memory_barriers(&last);
-        gpu.device().cmd_pipeline_barrier2(commands, &info);
-        // The next frame draws to the back buffer again.
-        gpu.full_barrier(commands);
     }
 }
 
@@ -897,10 +1029,16 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
         if flags & DXGI_PRESENT_TEST.0 != 0 {
             return S_OK;
         }
-        // This asks the swap chain for its back buffer, so the window must not be locked.
-        if reshade::is_there() && self.window().is_main {
+        // Both ask the swap chain for something of ours, so the window must not be locked.
+        let is_main = self.window().is_main;
+        if is_main {
             // SAFETY: neither is the state.
-            unsafe { reshade::present() };
+            unsafe {
+                overlay::listen();
+                if reshade::is_there() {
+                    reshade::present();
+                }
+            }
         }
         if let Err(error) = self.window().present(interval != 0) {
             log::once(format_args!("a frame is not shown: {error}"));

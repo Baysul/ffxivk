@@ -53,6 +53,10 @@ scripts/stage-renderer.sh /path/to/ffxivk/target/x86_64-pc-windows-gnu/release
 
 The launcher uses ffxivk the next time you start the game.
 
+## In the game
+
+Press Ctrl+F10 to show the frame rate and to switch FSR 4, frame generation and ReShade on or off while you play.
+
 ## If something goes wrong
 
 If ffxivk doesn't recognize your version of the game, for example after an update, DXVK draws the game as usual.

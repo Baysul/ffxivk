@@ -12,6 +12,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let signatures = targets::ALL
         .iter()
         .chain(targets::dlss::ALL)
+        .chain(targets::settings::ALL)
         .chain(targets::patches::DATA);
     let targets = signatures.map(|signature| {
         let address = signature.find(text);

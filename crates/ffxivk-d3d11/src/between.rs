@@ -6,7 +6,7 @@
 //! done a second time, from this copy. Whatever plugins draw comes later, and counts as UI, too.
 
 use crate::{
-    ending,
+    choices, ending,
     live::{POINTERS, State, live},
     log,
     objects::address,
@@ -85,11 +85,17 @@ struct Maker {
 }
 
 impl Between {
-    /// Loads the library if `FFXIVK_FRAME_GENERATION` is `on`, or `always`, for frames that the screen has no time for.
-    pub fn load() -> Result<Self> {
+    /// Whether somebody wants the library to be loaded, and wants frames even if the screen has no time for them.
+    pub fn is_wanted() -> (bool, bool) {
         let wanted = std::env::var_os("FFXIVK_FRAME_GENERATION").unwrap_or_default();
         let is_always = wanted == "always";
-        if wanted != "on" && !is_always {
+        (wanted == "on" || is_always, is_always)
+    }
+
+    /// Loads the library if `FFXIVK_FRAME_GENERATION` is `on`, or `always`, for frames that the screen has no time for.
+    pub fn load() -> Result<Self> {
+        let (is_wanted, is_always) = Self::is_wanted();
+        if !is_wanted {
             return Err("FFXIVK_FRAME_GENERATION is not on".into());
         }
         // SAFETY: this is the name of AMD's library, and the device stays until the process ends.
@@ -418,6 +424,21 @@ impl State {
                 between.stop();
                 T::default()
             }
+        }
+    }
+
+    /// Puts away what makes frames in between while the player wants none, and gets it back after that. Then everything is as if
+    /// there were none at all.
+    pub fn choose_between(&mut self) {
+        if choices::get().generation {
+            if self.between.is_none() {
+                self.between = self.parked.take();
+            }
+        } else if let Some(mut between) = self.between.take() {
+            between.stop();
+            between.step = Step::Nothing;
+            between.last = None;
+            self.parked = Some(between);
         }
     }
 

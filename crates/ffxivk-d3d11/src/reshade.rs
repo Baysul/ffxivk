@@ -17,7 +17,6 @@ use ffxivk_backend::{Result, builder::Objects as _};
 use ffxivk_cmd_ir::{
     Address, Memory as _,
     context::{Bound, Data},
-    object::SwapChain,
     state::Stage,
 };
 use std::{
@@ -31,11 +30,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE},
-        Graphics::{
-            Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
-            Direct3D11::*,
-            Dxgi::{Common::*, IDXGISwapChain},
-        },
+        Graphics::{Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D, Direct3D11::*, Dxgi::Common::*},
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
     },
     core::{Interface, PCSTR, s, w},
@@ -255,12 +250,7 @@ impl Effects {
         let engine = ENGINE.get().ok_or("the engine is unknown")?;
         // SAFETY: the engine keeps its device and its swap chain for as long as it draws.
         unsafe {
-            let place = Address(engine.device.read()).offset(ffxivk_cmd_ir::device::SWAP_CHAIN);
-            let swap_chain: Option<Address> = MEMORY.value(place);
-            let place = swap_chain.ok_or("no swap chain")?.offset(SwapChain::DXGI);
-            let raw: Option<Address> = MEMORY.value(place);
-            let raw = raw.ok_or("no swap chain")?.0 as *mut c_void;
-            let swap_chain = IDXGISwapChain::from_raw_borrowed(&raw).ok_or("no swap chain")?;
+            let swap_chain = engine.swap_chain()?;
             let device: ID3D11Device = swap_chain.GetDevice()?;
             let context = device.GetImmediateContext()?;
             let mut runtime = ptr::null_mut();

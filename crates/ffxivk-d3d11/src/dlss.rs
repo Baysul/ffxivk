@@ -32,6 +32,11 @@ const SUPER_SAMPLING: u32 = 1;
 
 static FSR: OnceLock<Fsr> = OnceLock::new();
 
+/// Whether FSR is there for the game to use.
+pub fn is_there() -> bool {
+    FSR.get().is_some()
+}
+
 /// The game tells the upscaler the whole jitter of the camera, but moves the camera by 0.6 of it, and by less when it draws
 /// smaller. No upscaler can make up for that, because it does not know. So with DLSS on, the camera moves by all of it:
 ///

@@ -2,7 +2,7 @@
 
 use crate::{
     between::Between,
-    ending,
+    choices, ending,
     engine::ENGINE,
     immediate::Immediate,
     listener, log,
@@ -165,6 +165,7 @@ pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
         has_ended_query: false,
         beginnings: Beginnings::new(),
         between: None,
+        parked: None,
         scene: Scene::default(),
         window: None,
         has_seen_ui: false,
@@ -243,6 +244,8 @@ pub struct State {
     pub beginnings: Beginnings,
     /// `None` if nobody wants frames in between, or if they do not work.
     pub between: Option<Between>,
+    /// The same, while the player wants none.
+    pub parked: Option<Between>,
     /// What ReShade's effects want to know.
     pub scene: Scene,
     /// The back buffer of the game's window, if anybody wants to know.
@@ -464,6 +467,7 @@ impl State {
     /// is.
     pub fn next_frame(&mut self) -> Result<()> {
         self.submitter.times.frame();
+        self.choose_between();
         self.has_queue = false;
         self.failed_tones = false;
         let count = self.frames.len();
@@ -684,8 +688,11 @@ impl Queued {
                 state.builder.forget();
                 let immediate = state.immediate.clone();
                 drop(state);
-                // SAFETY: the state is not locked.
-                unsafe { reshade::render(scene, &facts) };
+                // Without this, there are no effects in this frame. Its window comes later.
+                if choices::get().reshade {
+                    // SAFETY: the state is not locked.
+                    unsafe { reshade::render(scene, &facts) };
+                }
                 state = live().state();
                 // The engine must not notice anything, and the memory of its constants can be another one now.
                 state.immediate = immediate;

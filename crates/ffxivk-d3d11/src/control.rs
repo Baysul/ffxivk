@@ -15,11 +15,11 @@
 //! A thread looks for the file, but only the render thread changes something, between two frames. So each time in the log is
 //! about one state, and each frame is measured as a whole.
 
-use crate::{between, is_named, is_wanted_in_engine, log, pacing};
+use crate::{between, choices, is_named, is_wanted_in_engine, log, pacing};
 use std::{
     fs, io,
     path::Path,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
 };
@@ -27,7 +27,7 @@ use std::{
 const EVERY: Duration = Duration::from_millis(250);
 const LASTING: Duration = Duration::from_secs(60);
 
-/// Everything is as usual by default.
+/// Everything is as usual by default: as the player chose it.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Wanted {
     /// Somebody measures.
@@ -41,12 +41,34 @@ pub struct Wanted {
     engine: String,
 }
 
-/// What the render thread has not seen yet.
-static NEXT: Mutex<Option<Wanted>> = Mutex::new(None);
+struct Latest {
+    wanted: Wanted,
+    /// The render thread has not seen it yet.
+    is_new: bool,
+}
+
+static LATEST: Mutex<Option<Latest>> = Mutex::new(None);
+
+fn latest() -> MutexGuard<'static, Option<Latest>> {
+    LATEST.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// What to change now, if it is something else than before.
 pub fn next() -> Option<Wanted> {
-    NEXT.lock().unwrap_or_else(PoisonError::into_inner).take()
+    let mut latest = latest();
+    let latest = latest.as_mut().filter(|latest| latest.is_new)?;
+    latest.is_new = false;
+    Some(latest.wanted.clone())
+}
+
+/// The player chose something else, so what is usual is different now.
+pub fn choose_again() {
+    let mut latest = latest();
+    let wanted = latest.take().map(|latest| latest.wanted);
+    *latest = Some(Latest {
+        wanted: wanted.unwrap_or_default(),
+        is_new: true,
+    });
 }
 
 /// None if nobody measures.
@@ -74,9 +96,10 @@ fn read(path: &Path) -> Option<Wanted> {
 
 impl Wanted {
     pub fn choose_pacing(&self) {
-        let is_on = pacing::is_wanted() && !self.has_no_pacing;
+        let choices = choices::get();
+        let is_on = choices.pacing && !self.has_no_pacing;
         pacing::turn(is_on);
-        between::turn(!self.has_none_between);
+        between::turn(choices.generation && !self.has_none_between);
         log::write(format_args!(
             "control: frames are {}{}",
             if is_on {
@@ -84,7 +107,7 @@ impl Wanted {
             } else {
                 "shown when they are ready"
             },
-            if self.has_none_between {
+            if self.has_none_between || !choices.generation {
                 ", none in between"
             } else {
                 ""
@@ -94,8 +117,9 @@ impl Wanted {
 
     /// Lets the engine have its own version of what it should have, and ours of the rest.
     pub fn choose_engine(&self) {
+        let is_wanted = choices::get().engine;
         let parts = ffxivk_engine_opt::choose(|name| {
-            is_wanted_in_engine(name) && !is_named(&self.engine, name)
+            is_wanted && is_wanted_in_engine(name) && !is_named(&self.engine, name)
         });
         let parts = parts
             .map(|(name, is_ours)| format!("{name} {}", if is_ours { "ours" } else { "theirs" }));
@@ -118,7 +142,10 @@ pub fn start() -> io::Result<()> {
             let wanted = read(&path).unwrap_or_default();
             if wanted != last {
                 last.clone_from(&wanted);
-                *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(wanted);
+                *latest() = Some(Latest {
+                    wanted,
+                    is_new: true,
+                });
             }
             thread::sleep(EVERY);
         }

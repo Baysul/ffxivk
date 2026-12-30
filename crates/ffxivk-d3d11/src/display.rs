@@ -3,6 +3,7 @@
 
 use crate::{
     live::live,
+    overlay::numbers,
     pacing::{self, Pacer},
     screen::{Watch, seen},
 };
@@ -100,6 +101,8 @@ pub struct Shown {
     pub waiting: VecDeque<Frame>,
     /// Whether the images still fit the window.
     pub fits: bool,
+    /// Whether this is the game's window.
+    pub is_main: bool,
 }
 
 impl Display {
@@ -428,6 +431,9 @@ impl Shown {
         // SAFETY: the caller guarantees it, and the swap chain allows what the info has.
         let shown = unsafe { self.swap_chains.queue_present(*queue, &info) };
         drop(queue);
+        if self.is_main && shown.is_ok() {
+            numbers::shown();
+        }
         if let (Some(watch), Some((number, _))) = (&mut self.watch, watched) {
             if shown.is_err() {
                 watch.failed(number);

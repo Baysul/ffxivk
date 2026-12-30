@@ -1491,6 +1491,24 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
         Ok(())
     }
 
+    /// Copies data for vertices, indices and the like of commands that somebody else records for this frame.
+    pub fn upload(&mut self, data: &[u8]) -> Result<Slice> {
+        let room = &mut self.builder.rooms[self.builder.room];
+        let slice = room.memory.take(data.len() as u64, CONSTANT_ALIGNMENT)?;
+        // SAFETY: the slice is new.
+        unsafe { slice.write(data) };
+        Ok(slice)
+    }
+
+    /// The number of the descriptor of a texture, for shaders of somebody else in this frame. Only for textures that nobody
+    /// writes to after they were filled.
+    pub fn number(&mut self, view: &View) -> Result<u32> {
+        match view {
+            View::Texture(view) => view.number(self.turn),
+            View::Buffer(_) => Err("a view of a buffer, not of a texture".into()),
+        }
+    }
+
     /// Makes light of the game's picture. The second view is for shaders to write to, and shows an
     /// `R16G16B16A16_SFLOAT` texture.
     pub fn to_light(&mut self, from: Address, to: Address, size: [u32; 2]) -> Result<()> {
