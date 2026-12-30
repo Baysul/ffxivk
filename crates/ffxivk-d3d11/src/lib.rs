@@ -27,6 +27,7 @@ mod pictures;
 mod present;
 mod reshade;
 mod screen;
+mod sharing;
 mod submit;
 mod system;
 mod times;

@@ -4,7 +4,7 @@ use crate::{
     gpu::{Gpu, Memory, Result},
     memory::{self, Slice},
 };
-use ash::vk;
+use ash::{TaggedStructure as _, vk};
 use offset_allocator::{Allocation, Allocator};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -492,6 +492,60 @@ impl ImagePool {
     pub fn create(&self, info: &vk::ImageCreateInfo<'_>) -> Result<Image> {
         let image = self.create_with(info, true)?;
         image.ok_or_else(|| "no memory for an image".into())
+    }
+
+    /// An image in memory that another process made for one like it. `number` is what the system calls that memory.
+    ///
+    /// # Safety
+    /// The other image was made with the same info. Its contents stay as they are.
+    pub unsafe fn adopt(&self, info: &vk::ImageCreateInfo<'_>, number: u32) -> Result<Image> {
+        const KIND: vk::ExternalMemoryHandleTypeFlags =
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32_KMT;
+        if !self.gpu.can_adopt() {
+            return Err("the driver cannot open memory of other processes".into());
+        }
+        let device = self.gpu.device();
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(KIND);
+        let info = (*info).push(&mut external);
+        // SAFETY: the infos are complete, and the caller guarantees that the memory is made for such an image.
+        unsafe {
+            let image = device.create_image(&info, None)?;
+            let needs = device.get_image_memory_requirements(image);
+            let bind = || -> Result<ImageBlock> {
+                let kind = self.gpu.memory_type(needs.memory_type_bits, self.memory)?;
+                let mut alone = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let mut adopted = vk::ImportMemoryWin32HandleInfoKHR::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlagBits::OPAQUE_WIN32_KMT)
+                    .handle(number as vk::HANDLE);
+                let info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(needs.size)
+                    .memory_type_index(kind)
+                    .push(&mut alone)
+                    .push(&mut adopted);
+                let memory = device.allocate_memory(&info, None)?;
+                let bound = device.bind_image_memory(image, memory, 0);
+                bound.inspect_err(|_| device.free_memory(memory, None))?;
+                Ok(ImageBlock { memory, kind })
+            };
+            let block = bind().inspect_err(|_| device.destroy_image(image, None))?;
+            let place = Place {
+                block: lock(&self.blocks).add(Shared {
+                    block,
+                    size: needs.size,
+                    allocator: None,
+                    pieces: 1,
+                    used: needs.size,
+                    is_closing: false,
+                }),
+                allocation: None,
+                size: needs.size,
+            };
+            Ok(Image {
+                image,
+                needs,
+                place,
+            })
+        }
     }
 
     /// The same without new memory. `None` if there is no room.

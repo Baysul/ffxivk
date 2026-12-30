@@ -738,6 +738,50 @@ impl Device {
 
     /// `D3D11_TEXTURE1D_DESC`, `D3D11_TEXTURE2D_DESC` or `D3D11_TEXTURE3D_DESC`
     pub fn create_texture(&'static self, dimension: Dimension, words: &[u32]) -> Result<Texture> {
+        self.make_texture(dimension, words, |spec, bytes| {
+            let (lodging, image) = self.image(spec, bytes)?;
+            Ok((lodging, image, true))
+        })
+    }
+
+    /// Opens a texture that DXVK made in another process, with that process's `D3D11_TEXTURE2D_DESC` and the system's number for
+    /// the memory. It never moves.
+    ///
+    /// # Safety
+    /// This is what the texture was made with.
+    pub unsafe fn open_texture(&'static self, words: &[u32], number: u32) -> Result<Arc<Texture>> {
+        let texture = self.make_texture(Dimension::Two, words, |spec, _| {
+            // Vulkan only promises that both see the same picture if both images are made alike.
+            let family = words
+                .get(4)
+                .map_or(&[][..], |dxgi| format::with_srgb(*dxgi));
+            if family.is_empty() {
+                return Err("a shared texture in an unusual format".into());
+            }
+            let flags = spec.flags & !vk::ImageCreateFlags::EXTENDED_USAGE;
+            let spec = ImageSpec {
+                family,
+                flags: flags | vk::ImageCreateFlags::MUTABLE_FORMAT,
+                ..*spec
+            };
+            let images = self.images(Lodging::Fixed);
+            // SAFETY: the caller guarantees it.
+            let image = spec.with_info(|info| unsafe { images.adopt(info, number) })?;
+            // It is the other process's memory, but this one is given back when the texture goes away.
+            self.budget.took(image.size());
+            // It has its layout, and a picture in it.
+            Ok((Lodging::Fixed, image, false))
+        })?;
+        Ok(Arc::new(texture))
+    }
+
+    /// `image` makes the image, and says whether it is a new one.
+    fn make_texture(
+        &'static self,
+        dimension: Dimension,
+        words: &[u32],
+        image: impl FnOnce(&ImageSpec, u64) -> Result<(Lodging, Image, bool)>,
+    ) -> Result<Texture> {
         let (shape, kind, flags) = match dimension {
             Dimension::One => (
                 Shape::texture_1d(words),
@@ -840,13 +884,13 @@ impl Device {
             layers,
             usage,
         };
-        let held = self.image(&spec, shape.bytes())?;
+        let (lodging, image, is_new) = image(&spec, shape.bytes())?;
         let mut texture = Texture {
             generation: AtomicU32::new(0),
             uses: Held::default(),
             device: self,
-            image: AtomicU64::new(held.1.image.as_raw()),
-            held: Mutex::new(Some(held)),
+            image: AtomicU64::new(image.image.as_raw()),
+            held: Mutex::new(Some((lodging, image))),
             spec,
             shape,
             format,
@@ -857,7 +901,9 @@ impl Device {
             usage,
             rounds: Rounding::Nothing,
         };
-        self.expect(texture.image(), texture.aspects());
+        if is_new {
+            self.expect(texture.image(), texture.aspects());
+        }
         if can_round && !self.options.keeps_depth_bits {
             let part = |dxgi| {
                 let kind = vk::DescriptorType::SAMPLED_IMAGE;

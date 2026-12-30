@@ -14,6 +14,7 @@ use crate::{
         VertexShaderObject, address, body, buffer,
     },
     present::Presenter,
+    sharing,
 };
 use ash::vk;
 use ffxivk_backend::{
@@ -750,9 +751,35 @@ impl ID3D11Device_Impl for DeviceObject_Impl {
         to.write(Some(context.into()))
     }
 
-    fn OpenSharedResource(&self, _: HANDLE, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
-        log::once("a shared resource");
-        Err(E_NOTIMPL.into())
+    fn OpenSharedResource(
+        &self,
+        handle: HANDLE,
+        kind: *const GUID,
+        to: *mut *mut c_void,
+    ) -> Result<()> {
+        if to.is_null() {
+            return Err(S_FALSE.into());
+        }
+        // SAFETY: the caller guarantees the pointers.
+        unsafe {
+            to.write(ptr::null_mut());
+            live().check()?;
+            let adapter = self.adapter.GetDesc()?.AdapterLuid;
+            let opened = sharing::open(handle, adapter);
+            let opened = opened.inspect_err(|error| _ = live().is_loss(&**error));
+            let opened = or_log("a texture of another process", opened);
+            live().check()?;
+            let (body, mut description) = opened.ok_or(E_INVALIDARG)?;
+            description.MipLevels = mips(&body, description.MipLevels);
+            let mapped = Mapped::new(description.Usage);
+            let texture: ID3D11Texture2D = Texture2DObject {
+                body,
+                mapped,
+                description,
+            }
+            .keep();
+            texture.query(kind, to).ok()
+        }
     }
 
     fn CheckFormatSupport(&self, format: DXGI_FORMAT) -> Result<u32> {

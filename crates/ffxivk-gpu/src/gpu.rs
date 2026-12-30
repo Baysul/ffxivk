@@ -25,11 +25,12 @@ const EXTENSIONS: [&CStr; 10] = [
     ext::shader_stencil_export::NAME,
 ];
 
-/// What AMD's upscalers use where the GPU has it, and at the end what says how much memory is left.
-const OPTIONAL: [&CStr; 3] = [
+/// What AMD's upscalers use where the GPU has it, what says how much memory is left, and what opens textures of other processes.
+const OPTIONAL: [&CStr; 4] = [
     c"VK_KHR_compute_shader_derivatives",
     khr::cooperative_matrix::NAME,
     ext::memory_budget::NAME,
+    khr::external_memory_win32::NAME,
 ];
 
 /// What says when a frame was really on the screen, and what that needs.
@@ -86,6 +87,7 @@ pub struct Gpu {
     has_derivatives: bool,
     has_budget: bool,
     has_present_timing: bool,
+    can_adopt: bool,
     depth_bias: ext::depth_bias_control::Device,
     maintenance5: khr::maintenance5::Device,
     /// Vulkan lets one thread at a time use it.
@@ -211,6 +213,11 @@ impl Gpu {
         self.has_present_timing
     }
 
+    /// Whether images can have memory of another process (`VK_KHR_external_memory_win32`).
+    pub fn can_adopt(&self) -> bool {
+        self.can_adopt
+    }
+
     /// What the GPU's clock says, in nanoseconds.
     pub fn nanoseconds(&self, ticks: u64) -> u64 {
         (ticks as f64 * f64::from(self.timestamp_period)) as u64
@@ -266,7 +273,7 @@ impl Gpu {
             if let Some(name) = names.iter().find(|name| !has(name)) {
                 return Err(format!("{name:?} is not supported").into());
             }
-            let [has_derivatives, has_matrices, has_budget] = OPTIONAL.map(has);
+            let [has_derivatives, has_matrices, has_budget, can_adopt] = OPTIONAL.map(has);
             names.extend(OPTIONAL.into_iter().filter(|name| has(name)));
             let mut has_present_timing = can_ask_surfaces && TIMING.iter().all(|name| has(name));
             if has_present_timing {
@@ -365,6 +372,7 @@ impl Gpu {
                 has_derivatives,
                 has_budget,
                 has_present_timing,
+                can_adopt,
                 depth_bias: ext::depth_bias_control::Device::load(&instance, &device),
                 maintenance5: khr::maintenance5::Device::load(&instance, &device),
                 queue: Mutex::new(device.get_device_queue(QUEUE_FAMILY, 0)),
