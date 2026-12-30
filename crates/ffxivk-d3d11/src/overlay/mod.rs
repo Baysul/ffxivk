@@ -63,8 +63,9 @@ pub unsafe fn listen() {
 /// What makes the triangles, and what they are drawn with.
 pub struct Overlay {
     look: look::Painter,
-    /// The texture with the letters.
+    /// The texture with the letters, and whether some are missing in it.
     letters: Option<View>,
+    is_missing_some: bool,
     painter: Option<Painter>,
     numbers: Numbers,
     counted: Option<Instant>,
@@ -86,6 +87,7 @@ impl Overlay {
         Self {
             look: look::Painter::new(),
             letters: None,
+            is_missing_some: true,
             painter: None,
             numbers: Numbers::default(),
             counted: None,
@@ -149,10 +151,12 @@ impl Overlay {
         };
         let size = [width as f32, height as f32];
         let mut painting = self.look.paint(size, &sight);
-        panel::drawn(size, painting.area, painting.rows);
-        if let Some((size, texels)) = self.look.new_letters() {
-            self.letters = None;
+        panel::drawn(size, painting.areas, painting.rows);
+        self.is_missing_some |= self.look.has_new_letters();
+        if self.is_missing_some {
+            let (size, texels) = self.look.letters();
             self.letters = Some(letters(size, &texels)?);
+            self.is_missing_some = false;
         }
         if painting.indices.is_empty() {
             return Ok(None);

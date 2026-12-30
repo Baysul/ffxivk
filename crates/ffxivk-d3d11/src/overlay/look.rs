@@ -133,7 +133,7 @@ pub struct Painting {
     pub corners: Vec<Vertex>,
     pub indices: Vec<u32>,
     /// All of it.
-    pub area: Option<Rect>,
+    pub areas: Vec<Rect>,
     pub rows: Vec<(Rect, Row)>,
 }
 
@@ -208,13 +208,17 @@ impl Painter {
         }
     }
 
-    /// The texture with the letters, if there are new ones since the last time: its size, and four bytes for each texel.
-    pub fn new_letters(&mut self) -> Option<([usize; 2], Vec<u8>)> {
-        // It says which part is new, but letters come rarely, so all of it is made anew then.
-        _ = self.fonts.font_image_delta()?;
+    /// Whether there are new letters since the last time. It could say which part is new, but they come rarely, so all of the
+    /// texture is made anew then.
+    pub fn has_new_letters(&mut self) -> bool {
+        self.fonts.font_image_delta().is_some()
+    }
+
+    /// The texture with the letters: its size, and four bytes for each texel.
+    pub fn letters(&self) -> ([usize; 2], Vec<u8>) {
         let image = self.fonts.image();
         let bytes = image.pixels().iter().flat_map(|color| color.to_array());
-        Some((image.resolution(), bytes.collect()))
+        (image.resolution(), bytes.collect())
     }
 
     /// Draws everything for a window of this size.
@@ -267,7 +271,6 @@ impl Painter {
         } else {
             EDGE
         };
-        let mut area = Rect::NOTHING;
         if let Some([width, height]) = display {
             let place = Rect::from_min_size(pos2(left(width), top), vec2(width, height));
             canvas.back(place);
@@ -276,20 +279,19 @@ impl Painter {
                 Size::Small => canvas.small(place.min, sight),
                 _ => canvas.line(place.min, sight),
             }
-            area = area.union(place);
+            painting.areas.push(place * scale);
             top = place.max.y + GAP;
         }
         if let (Some([width, height]), Some(panel)) = (panel, sight.panel) {
             let place = Rect::from_min_size(pos2(left(width), top), vec2(width, height));
             canvas.back(place);
             painting.rows = canvas.panel(place.min, panel);
-            area = area.union(place);
+            painting.areas.push(place * scale);
             if let Some([x, y]) = panel.pointer.filter(|_| panel.draws_pointer) {
                 canvas.pointer(pos2(x, y) / scale);
             }
         }
         let shapes = canvas.shapes;
-        painting.area = area.is_positive().then(|| area * scale);
         for (place, _) in &mut painting.rows {
             *place = *place * scale;
         }
@@ -443,11 +445,11 @@ impl Canvas<'_> {
         tint: Option<Tint>,
         is_filled: bool,
     ) {
+        let skipped = values.len().saturating_sub(place.width() as usize);
+        let values = &values[skipped..];
         if values.len() < 2 {
             return;
         }
-        let skipped = values.len().saturating_sub(place.width() as usize);
-        let values = &values[skipped..];
         let height = place.height();
         let points: Vec<_> = values
             .iter()

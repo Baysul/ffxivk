@@ -183,7 +183,7 @@ pub mod dlss {
 
 /// The game's own settings, for our switch for FSR.
 pub mod settings {
-    use super::{Resolve, Signature};
+    use super::{Check, Resolve, Signature};
     use std::ffi::CStr;
 
     pub const FRAMEWORK: Signature = Signature {
@@ -194,15 +194,24 @@ pub mod settings {
             length: 7,
         },
     };
-    pub const SET_VALUE: Signature = Signature {
-        name: "ConfigEntry::SetValueUInt",
-        pattern: "48 83 EC ?? 44 8B 51 ?? 44 8B CA 44 8B 59",
-        resolve: Resolve::Start,
-    };
+    /// Its code has the offsets of an entry's value, its bounds and its owner, so the check is one for them, too.
+    pub const SET_VALUE: (Signature, Check) = (
+        Signature {
+            name: "ConfigEntry::SetValueUInt",
+            pattern: "48 83 EC ?? 44 8B 51 ?? 44 8B CA 44 8B 59",
+            resolve: Resolve::Start,
+        },
+        Check {
+            hash: 0xF6AB_45E1_D8D3_3D4B,
+            length: 0xB5,
+            displacements: &[0x31, 0xAA],
+        },
+    );
     /// The setting for the upscaler. Its number changes with patches, but its name does not.
     pub const UPSCALER: &CStr = c"GraphicsRezoUpscaleType";
 
-    pub const ALL: &[Signature] = &[FRAMEWORK, SET_VALUE];
+    pub const DATA: &[Signature] = &[FRAMEWORK];
+    pub const FUNCTIONS: &[(Signature, Check)] = &[SET_VALUE];
 }
 
 /// Functions of the engine that `ffxivk-engine-opt` replaces, and what they use. The code of each has to be exactly what we

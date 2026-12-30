@@ -55,7 +55,7 @@ The launcher uses ffxivk the next time you start the game.
 
 ## In the game
 
-Press Ctrl+F10 to show the frame rate and to switch FSR 4, frame generation and ReShade on or off while you play.
+Press Ctrl+F11 to show the frame rate and to switch FSR 4, frame generation and ReShade on or off while you play.
 
 ## If something goes wrong
 

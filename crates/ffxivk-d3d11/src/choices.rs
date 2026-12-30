@@ -13,8 +13,8 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DELETE, VK_END, VK_F1, VK_F10, VK_F24, VK_HOME, VK_INSERT, VK_NEXT, VK_PAUSE, VK_PRIOR,
-    VK_SCROLL,
+    VK_DELETE, VK_END, VK_F1, VK_F4, VK_F11, VK_F24, VK_HOME, VK_INSERT, VK_NEXT, VK_PAUSE,
+    VK_PRIOR, VK_SCROLL,
 };
 
 /// How much of the display is there.
@@ -114,8 +114,9 @@ const KEYS: [(u16, &str); 9] = [
 ];
 
 impl Key {
+    /// KDE keeps Ctrl+F7 to Ctrl+F10 and Ctrl+F12 for itself, so the game never hears of them. ReShade has Shift+F1.
     const USUAL: Self = Self {
-        code: VK_F10.0,
+        code: VK_F11.0,
         control: true,
         alt: false,
         shift: false,
@@ -124,7 +125,9 @@ impl Key {
     /// Whether it can be the one: it has a name, and nobody types with it.
     pub fn can_be(self) -> bool {
         let is_typed = matches!(self.code, 0x30..=0x5A | 0xDC);
-        self.word().is_some() && (!is_typed || self.control || self.alt)
+        // That one closes the window.
+        let is_end = self.alt && self.code == VK_F4.0;
+        self.word().is_some() && !is_end && (!is_typed || self.control || self.alt)
     }
 
     fn word(self) -> Option<String> {

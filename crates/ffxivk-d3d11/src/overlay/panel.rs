@@ -38,9 +38,9 @@ pub const LEFT: Button = 1;
 
 struct Shared {
     facts: Facts,
-    /// The size of the window's picture, where the panel is on it, and its lines.
+    /// The size of the window's picture, where the display and the panel are on it, and the panel's lines.
     size: [f32; 2],
-    area: Option<Rect>,
+    areas: Vec<Rect>,
     rows: Vec<(Rect, Row)>,
     /// Where the pointer is on the window's picture. `None` until it moves.
     pointer: Option<[f32; 2]>,
@@ -53,8 +53,26 @@ struct Shared {
     pressed: Option<Row>,
     /// The next key is the new one for the panel.
     awaits_key: bool,
-    /// A key that the game did not hear of. It must not hear of its release either.
-    key: Option<u16>,
+    keys: Keys,
+}
+
+/// Keys that the game did not hear of, by their codes. It must not hear of their release either.
+struct Keys([u64; 4]);
+
+impl Keys {
+    fn has(&self, code: u16) -> bool {
+        let [word, bit] = [code / 64, code % 64];
+        self.0
+            .get(usize::from(word))
+            .is_some_and(|word| word >> bit & 1 != 0)
+    }
+
+    fn put(&mut self, code: u16, is_ours: bool) {
+        let [word, bit] = [code / 64, code % 64];
+        if let Some(word) = self.0.get_mut(usize::from(word)) {
+            *word = *word & !(1 << bit) | u64::from(is_ours) << bit;
+        }
+    }
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
@@ -66,7 +84,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
         waits_for_screen: false,
     },
     size: [0.0; 2],
-    area: None,
+    areas: Vec::new(),
     rows: Vec::new(),
     pointer: None,
     is_hidden: false,
@@ -74,7 +92,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     theirs: 0,
     pressed: None,
     awaits_key: false,
-    key: None,
+    keys: Keys([0; 4]),
 });
 
 static IS_OPEN: AtomicBool = AtomicBool::new(false);
@@ -145,17 +163,15 @@ pub fn panel(facts: Facts) -> Option<Panel> {
 }
 
 /// The panel was drawn like this.
-pub fn drawn(size: [f32; 2], area: Option<Rect>, rows: Vec<(Rect, Row)>) {
+pub fn drawn(size: [f32; 2], areas: Vec<Rect>, rows: Vec<(Rect, Row)>) {
     let mut shared = shared();
-    (shared.size, shared.area, shared.rows) = (size, area, rows);
+    (shared.size, shared.areas, shared.rows) = (size, areas, rows);
 }
 
 impl Shared {
     fn is_over(&self) -> bool {
         let pointer = self.pointer.map(|[x, y]| pos2(x, y));
-        self.area
-            .zip(pointer)
-            .is_some_and(|(area, pointer)| area.contains(pointer))
+        pointer.is_some_and(|pointer| self.areas.iter().any(|area| area.contains(pointer)))
     }
 
     fn marked(&self) -> Option<Row> {
@@ -170,23 +186,31 @@ impl Shared {
         self.pointer = Some([x * self.size[0], y * self.size[1]]);
     }
 
-    fn click(&mut self, row: Row) {
-        let state = switches(self.facts);
-        let state = state.iter().find(|(known, _)| *known == row);
-        if matches!(state, Some((_, State::Cannot(_)))) {
-            return;
-        }
-        match row {
-            Row::Fsr => upscaling::change(),
-            Row::Generation => choices::change(|choices| choices.generation ^= true),
-            Row::Pacing => choices::change(|choices| choices.pacing ^= true),
-            Row::Engine => choices::change(|choices| choices.engine ^= true),
-            Row::Reshade => choices::change(|choices| choices.reshade ^= true),
-            Row::Size => choices::change(choices::Choices::next_size),
-            Row::Corner => choices::change(choices::Choices::next_corner),
-            Row::Background => choices::change(choices::Choices::next_background),
-            Row::Key => self.awaits_key = true,
-        }
+    /// Notes which buttons are held. One that did not go down on the panel is the game's, also if that was while it was closed.
+    fn hold(&mut self, held: Button) {
+        // Another window can have got the release.
+        self.ours &= held;
+        self.theirs = held & !self.ours;
+    }
+}
+
+/// Does what a line of the panel is for. Nothing may be locked, see [`upscaling::change`].
+fn click(row: Row, facts: Facts) {
+    let state = switches(facts);
+    let state = state.iter().find(|(known, _)| *known == row);
+    if matches!(state, Some((_, State::Cannot(_)))) {
+        return;
+    }
+    match row {
+        Row::Fsr => upscaling::change(),
+        Row::Generation => choices::change(|choices| choices.generation ^= true),
+        Row::Pacing => choices::change(|choices| choices.pacing ^= true),
+        Row::Engine => choices::change(|choices| choices.engine ^= true),
+        Row::Reshade => choices::change(|choices| choices.reshade ^= true),
+        Row::Size => choices::change(choices::Choices::next_size),
+        Row::Corner => choices::change(choices::Choices::next_corner),
+        Row::Background => choices::change(choices::Choices::next_background),
+        Row::Key => shared().awaits_key = true,
     }
 }
 
@@ -200,9 +224,7 @@ pub fn follows_mouse() -> bool {
 pub fn moved(place: [f32; 2], held: Button, is_hidden: impl FnOnce() -> bool) -> bool {
     let mut shared = shared();
     shared.point(place);
-    // Another window can have got the release.
-    shared.theirs &= held;
-    shared.ours &= held;
+    shared.hold(held);
     let is_ours = shared.ours != 0 || is_open() && shared.theirs == 0 && shared.is_over();
     if is_ours {
         shared.is_hidden = is_hidden();
@@ -210,9 +232,13 @@ pub fn moved(place: [f32; 2], held: Button, is_hidden: impl FnOnce() -> bool) ->
     is_ours
 }
 
-pub fn pressed(place: [f32; 2], button: Button) -> bool {
+/// A button went down, with these held now.
+pub fn pressed(place: [f32; 2], button: Button, held: Button) -> bool {
     let mut shared = shared();
     shared.point(place);
+    shared.hold(held & !button);
+    // Whoever clicks somewhere else has something else in mind than a new key.
+    shared.awaits_key = false;
     let is_ours = is_open() && shared.theirs == 0 && shared.is_over();
     if is_ours {
         shared.ours |= button;
@@ -233,15 +259,19 @@ pub fn released(place: [f32; 2], button: Button) -> bool {
     shared.theirs &= !button;
     if is_ours && button == LEFT {
         let row = shared.pressed.take();
-        if let Some(row) = row.filter(|row| is_open() && shared.marked() == Some(*row)) {
-            shared.click(row);
+        let row = row.filter(|row| is_open() && shared.marked() == Some(*row));
+        let facts = shared.facts;
+        drop(shared);
+        if let Some(row) = row {
+            click(row, facts);
         }
     }
     is_ours
 }
 
-pub fn turned_wheel() -> bool {
-    let shared = shared();
+pub fn turned_wheel(held: Button) -> bool {
+    let mut shared = shared();
+    shared.hold(held);
     is_open() && shared.theirs == 0 && shared.is_over()
 }
 
@@ -251,6 +281,11 @@ pub fn key_pressed(key: Key, is_repeated: bool) -> bool {
     /// Shift, control and alt, also as left and right ones.
     const HELD: [std::ops::RangeInclusive<u16>; 2] = [0x10..=0x12, 0xA0..=0xA5];
     let mut shared = shared();
+    if is_repeated {
+        // Whoever got it first gets the rest, whatever is held by now.
+        return shared.keys.has(key.code);
+    }
+    shared.keys.put(key.code, false);
     let awaits = shared.awaits_key && is_open();
     if awaits && !HELD.iter().any(|held| held.contains(&key.code)) {
         if key.code == ESCAPE {
@@ -259,23 +294,24 @@ pub fn key_pressed(key: Key, is_repeated: bool) -> bool {
             shared.awaits_key = false;
             choices::change(|choices| choices.key = key);
         }
-        shared.key = Some(key.code);
+        shared.keys.put(key.code, true);
         return true;
     }
     if choices::get().key != key {
-        return shared.key == Some(key.code) && is_repeated;
+        return false;
     }
-    if !is_repeated {
-        IS_OPEN.fetch_xor(true, Ordering::Relaxed);
-        shared.awaits_key = false;
-        shared.pressed = None;
-        // It can be anywhere by now.
-        shared.pointer = None;
-    }
-    shared.key = Some(key.code);
+    IS_OPEN.fetch_xor(true, Ordering::Relaxed);
+    shared.awaits_key = false;
+    shared.pressed = None;
+    // It can be anywhere by now.
+    shared.pointer = None;
+    shared.keys.put(key.code, true);
     true
 }
 
 pub fn key_released(code: u16) -> bool {
-    shared().key.take_if(|key| *key == code).is_some()
+    let mut shared = shared();
+    let is_ours = shared.keys.has(code);
+    shared.keys.put(code, false);
+    is_ours
 }

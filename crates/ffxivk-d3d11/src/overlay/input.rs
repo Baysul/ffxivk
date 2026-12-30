@@ -6,6 +6,7 @@
 use super::{
     numbers,
     panel::{self, Button, LEFT},
+    upscaling,
 };
 use crate::{choices::Key, log};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -34,6 +35,9 @@ pub fn listen(window: HWND) {
     // SAFETY: the window is alive, and the function has these arguments.
     let hooked = unsafe {
         let thread = GetWindowThreadProcessId(window, None);
+        if thread == 0 {
+            return log::write("the overlay hears nothing: the window has no thread");
+        }
         numbers::follow(thread);
         SetWindowsHookExW(WH_GETMESSAGE, Some(look), None, thread)
     };
@@ -46,15 +50,20 @@ pub fn listen(window: HWND) {
 /// # Safety
 /// The system calls this, with a message.
 unsafe extern "system" fn look(code: i32, removed: WPARAM, message: LPARAM) -> LRESULT {
-    // SAFETY: the system gives a message that it is about to hand out, and we can change it.
+    // SAFETY: the system gives a message that it is about to hand out, and we can change it. Nobody has a reference to it while
+    // others can use it, too.
     unsafe {
-        if code == HC_ACTION as i32
-            && removed.0 as u32 & PM_REMOVE.0 != 0
-            && let Some(message) = (message.0 as *mut MSG).as_mut()
-            && message.hwnd.0.addr() as isize == WINDOW.load(Ordering::Relaxed)
-            && is_ours(message)
-        {
-            message.message = WM_NULL;
+        let place = message.0 as *mut MSG;
+        if code == HC_ACTION as i32 && removed.0 as u32 & PM_REMOVE.0 != 0 && !place.is_null() {
+            let message = place.read();
+            if message.hwnd.0.addr() as isize == WINDOW.load(Ordering::Relaxed) && is_ours(&message)
+            {
+                (&raw mut (*place).message).write(WM_NULL);
+            }
+            if panel::is_open() {
+                // The game's own window can change it, too.
+                upscaling::look();
+            }
         }
         CallNextHookEx(None, code, removed, message)
     }
@@ -119,23 +128,24 @@ unsafe fn is_ours(message: &MSG) -> bool {
         return false;
     }
     if matches!(kind, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-        return panel::turned_wheel();
+        return panel::turned_wheel(held(message.wParam.0));
     }
     // SAFETY: the caller guarantees the window.
     let Ok(place) = (unsafe { place(message.hwnd, message.lParam) }) else {
         return false;
     };
     let flags = message.wParam.0;
+    let now = held(flags);
     // Which of the two additional buttons it is.
     let other: Button = if flags >> 16 == 1 { 1 << 3 } else { 1 << 4 };
     const RIGHT: Button = 1 << 1;
     const MIDDLE: Button = 1 << 2;
     match kind {
-        WM_MOUSEMOVE => panel::moved(place, held(flags), is_pointer_hidden),
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => panel::pressed(place, LEFT),
-        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => panel::pressed(place, RIGHT),
-        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => panel::pressed(place, MIDDLE),
-        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => panel::pressed(place, other),
+        WM_MOUSEMOVE => panel::moved(place, now, is_pointer_hidden),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => panel::pressed(place, LEFT, now),
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => panel::pressed(place, RIGHT, now),
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => panel::pressed(place, MIDDLE, now),
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => panel::pressed(place, other, now),
         WM_LBUTTONUP => panel::released(place, LEFT),
         WM_RBUTTONUP => panel::released(place, RIGHT),
         WM_MBUTTONUP => panel::released(place, MIDDLE),

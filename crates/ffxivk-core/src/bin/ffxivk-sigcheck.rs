@@ -12,7 +12,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let signatures = targets::ALL
         .iter()
         .chain(targets::dlss::ALL)
-        .chain(targets::settings::ALL)
+        .chain(targets::settings::DATA)
         .chain(targets::patches::DATA);
     let targets = signatures.map(|signature| {
         let address = signature.find(text);
@@ -24,6 +24,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         .map(|field| (field.name, field.find(text).map(u64::from)));
     let functions = targets::patches::FUNCTIONS
         .iter()
+        .chain(targets::settings::FUNCTIONS)
         .map(|(signature, check)| {
             let address = signature.find(text).and_then(|rva| {
                 let code = text.from(rva).ok_or(ScanError::NotFound)?;

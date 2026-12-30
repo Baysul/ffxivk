@@ -77,13 +77,17 @@ pub fn frame(took: Duration, busy: Duration) {
         .pop_front_if(|(at, _)| now - *at > MINUTE)
         .is_some()
     {}
-    frames.busy += busy;
-    frames.count += 1;
+    if is_wanted() {
+        frames.busy += busy;
+        frames.count += 1;
+    }
 }
 
 /// The GPU worked for this many nanoseconds on a part of a frame.
 pub fn gpu(nanoseconds: u64) {
-    frames().gpu += nanoseconds;
+    if is_wanted() {
+        frames().gpu += nanoseconds;
+    }
 }
 
 pub fn shown() {
@@ -220,7 +224,10 @@ pub fn turn(on: bool) {
         .spawn(|| Watch::new().run());
     match started {
         Ok(started) => *thread = Some(started.thread().clone()),
-        Err(error) => log::once(format_args!("nobody counts for the display: {error}")),
+        Err(error) => {
+            IS_WANTED.store(false, Ordering::Relaxed);
+            log::once(format_args!("nobody counts for the display: {error}"));
+        }
     }
 }
 
@@ -286,6 +293,7 @@ impl Watch {
             choices::save();
             if !is_wanted() {
                 self.forget();
+                turn = 0;
                 // Somebody can have woken it in the meantime. Then this comes back at once.
                 thread::park();
                 continue;

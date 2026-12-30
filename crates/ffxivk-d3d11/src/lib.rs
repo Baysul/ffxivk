@@ -154,6 +154,7 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
     overlay::upscaling::find(&program);
     choices::load();
     // Before the first frame, everything becomes what the player chose.
+    live::live().state().choose_between();
     control::choose_again();
     reshade::load();
     if let Err(error) = control::start() {
