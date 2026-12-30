@@ -31,6 +31,7 @@ use ffxivk_gpu::{
     group_counts::GroupCounts,
     heap::Heaps,
     light::Converter,
+    memory::Slice,
     pool::{BufferPiece, BufferPool, Image, ImagePool},
     triangles,
 };
@@ -38,6 +39,7 @@ use ffxivk_shaders::Compiler;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     any::Any,
+    borrow::Cow,
     collections::VecDeque,
     iter,
     sync::{
@@ -631,12 +633,55 @@ impl Device {
         if data.len() as u64 != texture.shape.bytes() {
             return Err(format!("{} bytes for {:?}", data.len(), texture.shape).into());
         }
+        if !texture.is_packed() && texture.copy_size() == data.len() as u64 {
+            return self.fill_with(texture, data);
+        }
         self.fill_with(texture, &texture.to_vulkan(data))
+    }
+
+    /// Upload separate D3D11 subresources without first joining them into a temporary texture.
+    /// Each part has tight rows. The buffer offsets already account for alignment between parts.
+    pub fn fill_parts(&self, texture: &Texture, parts: &[Cow<'_, [u8]>]) -> Result<()> {
+        if parts.len() != texture.shape.parts() as usize {
+            return Err("wrong number of texture parts".into());
+        }
+        for (index, part) in (0..).zip(parts) {
+            let bytes: usize = texture.shape.extent(index, None).iter().product();
+            if part.len() != bytes || bytes > (u32::MAX - 3) as usize {
+                return Err(format!(
+                    "{} bytes for part {index} of {:?}",
+                    part.len(),
+                    texture.shape
+                )
+                .into());
+            }
+        }
+        if texture.is_packed() {
+            return self.fill(texture, &parts.concat());
+        }
+        self.upload(texture, texture.copy_size(), |slice, copies| {
+            for (part, copy) in parts.iter().zip(copies) {
+                let to = slice.after(copy.buffer_offset - slice.offset);
+                // SAFETY: the piece is new and each part fits its own copy region.
+                unsafe { to.write(part) };
+            }
+        })
     }
 
     /// The same, with data in the form that [`Texture::copies`] describes.
     pub fn fill_with(&self, texture: &Texture, data: &[u8]) -> Result<()> {
-        let size = data.len() as u64;
+        self.upload(texture, data.len() as u64, |slice, _| {
+            // SAFETY: the piece is new.
+            unsafe { slice.write(data) };
+        })
+    }
+
+    fn upload(
+        &self,
+        texture: &Texture,
+        size: u64,
+        write: impl FnOnce(Slice, &[vk::BufferImageCopy2<'_>]),
+    ) -> Result<()> {
         // When there is little of the GPU's memory left, it is better used for the texture itself.
         let homes = if self.budget.has_room(NEW_BLOCK.max(size)) {
             [Home::Filling, Home::ChangingCached]
@@ -646,9 +691,9 @@ impl Device {
         let take = |home| Ok::<_, Box<dyn std::error::Error>>((home, self.pool(home).take(size)?));
         let (home, piece) = take(homes[0]).or_else(|_| take(homes[1]))?;
         let slice = piece.slice;
-        // SAFETY: the piece is new.
-        unsafe { slice.write(data) };
-        let copy = (texture.image(), home, piece, texture.copies(slice.offset));
+        let regions = texture.copies(slice.offset);
+        write(slice, &regions);
+        let copy = (texture.image(), home, piece, regions);
         lock(&self.pending).copies.push(copy);
         Ok(())
     }

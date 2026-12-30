@@ -34,6 +34,7 @@ use ffxivk_cmd_ir::{
 };
 use ffxivk_gpu::format;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::c_void,
     fmt::Display,
@@ -118,18 +119,18 @@ unsafe fn from_words<const N: usize, T: Copy>(words: &[u32; N]) -> T {
     unsafe { *words.as_ptr().cast() }
 }
 
-/// The initial data of a texture, all parts in order and without padding.
+/// Borrow the caller's mip levels until the upload is queued. Only rows or slices with padding need repacking.
 ///
 /// # Safety
-/// `data` is null, or has as many items as the texture has parts, with pointers to data of that size.
-unsafe fn initial(
+/// `data` is null, or has as many items as the texture has parts. Their bytes must stay readable and unchanged for `'a`.
+unsafe fn initial<'a>(
     shape: Shape,
     data: *const D3D11_SUBRESOURCE_DATA,
-) -> ffxivk_backend::Result<Option<Vec<u8>>> {
+) -> ffxivk_backend::Result<Option<Vec<Cow<'a, [u8]>>>> {
     if data.is_null() {
         return Ok(None);
     }
-    let mut out = Vec::with_capacity(shape.bytes() as usize);
+    let mut out = Vec::with_capacity(shape.parts() as usize);
     for part in 0..shape.parts() {
         // SAFETY: the caller guarantees the items and their data.
         unsafe {
@@ -140,7 +141,14 @@ unsafe fn initial(
             let (row, slice) = (item.SysMemPitch, item.SysMemSlicePitch);
             let size = shape.data_size(part, None, row, slice);
             let bytes = std::slice::from_raw_parts(item.pSysMem.cast(), size);
-            out.extend_from_slice(&shape.tight(part, bytes, row, slice));
+            let [width, rows, slices] = shape.extent(part, None);
+            let tight = (rows == 1 || row as usize == width)
+                && (slices == 1 || slice as usize == width * rows);
+            out.push(if tight {
+                Cow::Borrowed(bytes)
+            } else {
+                Cow::Owned(shape.tight(part, bytes, row, slice))
+            });
         }
     }
     Ok(Some(out))
@@ -164,14 +172,14 @@ unsafe fn texture(
             };
             let shape = shape.ok_or("an unusual kind of texture")?;
             // SAFETY: the caller guarantees the data.
-            let data = unsafe { initial(shape, data) }?;
+            let data = unsafe { initial(shape, data) }?.map(|parts| parts.concat());
             let staging = device.create_staging(shape, data.as_deref())?;
             return Ok(Body::Staging(Arc::new(staging)));
         }
         let texture = device.create_texture(dimension, words)?;
         // SAFETY: the caller guarantees the data.
         if let Some(data) = unsafe { initial(texture.shape, data) }? {
-            device.fill(&texture, &data)?;
+            device.fill_parts(&texture, &data)?;
         }
         Ok(Body::Image(device.share(texture)))
     };
