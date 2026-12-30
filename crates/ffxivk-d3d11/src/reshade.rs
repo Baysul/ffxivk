@@ -30,7 +30,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::HMODULE,
+        Foundation::{FreeLibrary, HMODULE},
         Graphics::{
             Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
             Direct3D11::*,
@@ -207,8 +207,15 @@ impl Effects {
                 std::env::set_var(name, "1");
             }
             // It counts on this one, and Wine does not always have it. The library stays, so ReShade gets the same.
-            LoadLibraryW(w!("d3dcompiler_47.dll"))
+            let compiler = LoadLibraryW(w!("d3dcompiler_47.dll"))
                 .map_err(|error| format!("it needs d3dcompiler_47.dll: {error}"))?;
+            if is_from_wine(compiler) {
+                // Others may still find the right one.
+                _ = FreeLibrary(compiler);
+                return Err(
+                    "it needs Microsoft's d3dcompiler_47.dll, and this one is Wine's".into(),
+                );
+            }
             let module = LoadLibraryW(w!("ReShade64.dll"))?;
             let find = |name: PCSTR| {
                 GetProcAddress(module, name).ok_or("it has no functions for effects of others")
@@ -457,6 +464,19 @@ impl Effects {
         self.shown = Default::default();
         self.target = None;
     }
+}
+
+/// Whether a library is one of Wine's own, which says so right behind its first header.
+///
+/// # Safety
+/// The library is loaded.
+unsafe fn is_from_wine(library: HMODULE) -> bool {
+    const PLACE: usize = 0x40;
+    const NAME: &[u8] = b"Wine builtin DLL";
+    // SAFETY: the caller guarantees it, and every library starts with more than this.
+    let start =
+        unsafe { std::slice::from_raw_parts(library.0.cast::<u8>().byte_add(PLACE), NAME.len()) };
+    start == NAME
 }
 
 /// One of the functions of an object of ReShade's.
