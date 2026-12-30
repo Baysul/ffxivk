@@ -24,6 +24,8 @@ struct Passes<'a, C: Iterator> {
     table: &'a Table,
     calls: Peekable<C>,
     passes: &'a [Pass],
+    /// Whether what a pass leaves is compared before the next one runs.
+    are_compared: bool,
     /// The first step of each pass so far.
     starts: Vec<usize>,
 }
@@ -63,7 +65,7 @@ impl<'a, C: Iterator<Item = (usize, (&'a Call, &'a [u8]))>> Passes<'a, C> {
                     .get(self.starts.len())
                     .is_some_and(|pass| *pass.calls.start() <= index)
                 {
-                    let start = self.builder.split();
+                    let start = self.builder.split(self.are_compared);
                     self.starts.push(start);
                 }
                 return Ok(());
@@ -185,6 +187,7 @@ pub fn build(
     (recording, frame): (&Recording, usize),
     table: &Table,
     passes: &[Pass],
+    are_compared: bool,
 ) -> Result<Built> {
     let mut all = Passes {
         builder,
@@ -193,6 +196,7 @@ pub fn build(
         table,
         calls: recording.calls().enumerate().peekable(),
         passes,
+        are_compared,
         starts: Vec::new(),
     };
     run_queue(recording, frame, recording, &mut all)?;

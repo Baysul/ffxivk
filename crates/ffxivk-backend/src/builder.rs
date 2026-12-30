@@ -119,6 +119,8 @@ pub struct Builder {
     last_fixed: Option<(PackedFixed, usize)>,
     seen: Seen,
     occlusion: Occlusion,
+    /// The last copy of depth since the last [`Self::take`].
+    last_depth_copy: Option<LastCopy>,
     /// How often a shader expected another kind of view than the one that was bound.
     pub mismatches: usize,
 }
@@ -128,6 +130,14 @@ pub struct Builder {
 pub enum Clear {
     Bits([u32; 4]),
     Floats([f32; 4]),
+}
+
+/// Where a copy of depth is, for as long as it can still be left out.
+struct LastCopy {
+    /// Its number for the [`Tracker`], and its place in [`Frame::steps`].
+    number: u64,
+    step: usize,
+    to: vk::ImageView,
 }
 
 /// The occlusion queries that count what is drawn now.
@@ -201,6 +211,7 @@ impl Builder {
             last_fixed: None,
             seen: Seen::default(),
             occlusion: Occlusion::default(),
+            last_depth_copy: None,
             mismatches: 0,
         }
     }
@@ -260,6 +271,7 @@ impl Builder {
         self.end_step();
         self.fixed.clear();
         self.last_fixed = None;
+        self.last_depth_copy = None;
         let frame = std::mem::replace(&mut self.frame, self.device.spare.take());
         self.rooms[self.room].write(self.device)?;
         Ok(frame)
@@ -271,9 +283,13 @@ impl Builder {
         (self.frame.draws.len(), is_open)
     }
 
-    /// How many steps there are since the last [`Self::take`]. What comes next starts a new one.
-    pub fn split(&mut self) -> usize {
+    /// How many steps there are since the last [`Self::take`]. What comes next starts a new one. With `is_seen`, somebody looks
+    /// at what is there now, so no copy up to here is left out later.
+    pub fn split(&mut self, is_seen: bool) -> usize {
         self.end_step();
+        if is_seen {
+            self.last_depth_copy = None;
+        }
         self.frame.steps.len()
     }
 
@@ -312,6 +328,24 @@ impl Builder {
         }
         self.occlusion.open = Some(answer);
         Ok(())
+    }
+
+    /// The engine makes some copies of depth again before anybody used the ones from before. Those are left out: a new copy
+    /// always covers everything. `last_use` is the number of the last step that used the target before this one.
+    fn copy_depth(&mut self, barrier: Barrier, copy: DepthCopy, last_use: u64) {
+        if let Some(last) = &self.last_depth_copy
+            && last.to == copy.to
+            && last.number == last_use
+        {
+            // Its barrier stays, because later steps count on it.
+            self.frame.steps[last.step].work = Work::Wait;
+        }
+        self.last_depth_copy = Some(LastCopy {
+            number: self.tracker.step(),
+            step: self.frame.steps.len(),
+            to: copy.to,
+        });
+        self.step(barrier, Work::CopyDepth(copy));
     }
 
     /// Lets nothing be added to the last step.
@@ -957,9 +991,10 @@ impl<'a, M: Memory, O: Objects> Building<'a, M, O> {
             let copy = depth_copy(from, to, view, part)?;
             // This is a draw, but none that a query of the game may count.
             self.builder.stop_counting();
+            let last_use = to.uses.get(self.turn).latest();
             let uses = [(&from.uses, Use::ReadByPixels), (&to.uses, Use::Depth)];
             let barrier = self.next_step(uses)?;
-            self.builder.step(barrier, Work::CopyDepth(copy));
+            self.builder.copy_depth(barrier, copy, last_use);
             return self.builder.count_anew(self.turn);
         }
         if matches!(from.rounds, Rounding::To(..)) {

@@ -139,7 +139,14 @@ pub fn run(
     let frame = recording.buffered_frame();
     let frame = frame.ok_or("the recording does not tell which buffers belong to its frame")?;
     let queue = (recording, frame);
-    let built = passes::build(&mut builder, &mut turn, queue, &table, &passes)?;
+    let built = passes::build(
+        &mut builder,
+        &mut turn,
+        queue,
+        &table,
+        &passes,
+        !options.at_once,
+    )?;
     println!(
         "{} steps with {} draws built in {:.1?}",
         built.frame.steps.len(),
