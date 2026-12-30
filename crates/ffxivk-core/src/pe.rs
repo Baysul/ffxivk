@@ -1,6 +1,6 @@
 //! Minimal PE32+ reader: enough to find sections and translate addresses.
 
-use std::fmt;
+use std::{ffi::CStr, fmt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeError {
@@ -81,6 +81,43 @@ impl Snapshot {
             image_size: self.image_size,
         }
     }
+}
+
+/// Where a loaded DLL keeps the address of a function that it takes from another one, from the start of the DLL.
+///
+/// # Safety
+/// `base` is where a 64-bit DLL of this process starts, which stays loaded.
+pub unsafe fn import(base: *const u8, name: &CStr) -> Option<usize> {
+    /// Of the entry for the imports, from the start of the PE header.
+    const DIRECTORY: usize = 24 + 120;
+    const DESCRIPTOR: usize = 20;
+    const POINTER: usize = size_of::<u64>();
+    // SAFETY: the caller guarantees the DLL, and it was loaded with these tables.
+    let number = |at: usize| unsafe { base.add(at).cast::<u32>().read_unaligned() } as usize;
+    // SAFETY: as above.
+    let pointer = |at: usize| unsafe { base.add(at).cast::<u64>().read_unaligned() };
+    let first = number(number(0x3C) + DIRECTORY);
+    if first == 0 {
+        return None;
+    }
+    // Each list ends with a zero.
+    let descriptors = (first..).step_by(DESCRIPTOR);
+    for descriptor in descriptors.take_while(|&at| number(at + 12) != 0) {
+        let (names, addresses) = (number(descriptor), number(descriptor + 16));
+        if names == 0 {
+            continue;
+        }
+        let entries = (0..).step_by(POINTER).map(|at| (at, pointer(names + at)));
+        for (at, entry) in entries.take_while(|&(_, entry)| entry != 0) {
+            // Otherwise it has a number instead of a name.
+            let is_named = entry >> 63 == 0;
+            // SAFETY: the name is after a hint of two bytes, and ends with a zero.
+            if is_named && unsafe { CStr::from_ptr(base.add(entry as usize + 2).cast()) } == name {
+                return Some(addresses + at);
+            }
+        }
+    }
+    None
 }
 
 /// Copies memory that others can write to at the same time.

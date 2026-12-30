@@ -15,6 +15,7 @@ mod engine;
 mod immediate;
 mod interfaces;
 mod listener;
+mod listing;
 mod live;
 mod log;
 mod objects;
@@ -132,6 +133,13 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
                 Ok(()) => log::write(format_args!("engine: {name} are ours")),
                 Err(error) => log::write(format_args!("engine: {name} stay as they are: {error}")),
             }
+        }
+    }
+    if listing::is_wanted() {
+        // SAFETY: the game makes one device.
+        match unsafe { listing::install() } {
+            Ok(()) => log::write(format_args!("lists of DLLs are faster")),
+            Err(error) => log::write(format_args!("lists of DLLs are not all faster: {error}")),
         }
     }
     if let Err(error) = control::start() {

@@ -1,13 +1,13 @@
 //! The program that this process runs, and changes to its code.
 
 use crate::{
-    pe::{Snapshot, read_changing},
+    pe::{self, Snapshot, read_changing},
     signature::{Check, Field, Signature},
 };
 use std::{
-    ffi::c_void,
+    ffi::{CStr, c_void},
     ops::Deref,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 use windows::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
@@ -306,6 +306,34 @@ impl Program {
     }
 }
 
+/// Gives a DLL a function of ours in place of one that it takes from another DLL. `original` is set to that one before ours
+/// can run.
+///
+/// # Safety
+/// A 64-bit DLL starts at `base`, which stays loaded, and ours takes what the other function takes.
+pub unsafe fn replace_import(
+    base: *mut u8,
+    name: &CStr,
+    ours: *const (),
+    original: &AtomicPtr<()>,
+) -> Result<()> {
+    // SAFETY: the caller guarantees the DLL.
+    let place = unsafe { pe::import(base, name) };
+    let place = place.ok_or_else(|| format!("{} is not imported", name.to_string_lossy()))?;
+    let at = base.wrapping_add(place).cast::<*mut ()>();
+    if !at.is_aligned() {
+        return Err("a pointer is not aligned".into());
+    }
+    // SAFETY: it is in the DLL's table, which has only pointers, and nobody else changes it.
+    unsafe {
+        with_writable(at, PAGE_READWRITE, || {
+            let at = AtomicPtr::from_ptr(at);
+            original.store(at.load(Ordering::Relaxed), Ordering::Release);
+            at.store(ours.cast_mut(), Ordering::Release);
+        })
+    }
+}
+
 /// Fails if what the code leads to is not what it was when the caller looked at it first.
 pub fn same<T: PartialEq>(now: T, before: T) -> Result<()> {
     if now == before {
@@ -321,10 +349,10 @@ fn jump(target: *const ()) -> [u8; 14] {
     code
 }
 
-/// Gives a part of the program this protection as long as `change` runs. If this fails, `change` did not run.
+/// Gives a part of a loaded image this protection as long as `change` runs. If this fails, `change` did not run.
 ///
 /// # Safety
-/// The program has a `T` there, and others can do with it what they do, meanwhile, too.
+/// The image has a `T` there, and others can do with it what they do, meanwhile, too.
 unsafe fn with_writable<T, R>(
     at: *mut T,
     protection: PAGE_PROTECTION_FLAGS,
