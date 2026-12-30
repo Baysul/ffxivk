@@ -5,11 +5,14 @@
 
 use crate::{
     device,
+    display::{Display, Frame, Image, SEMAPHORES, Shown},
     interfaces::{IDXGIVkSurfaceFactory, IDXGIVkSwapChain, IDXGIVkSwapChain_Impl},
     live::live,
     log,
     objects::{Body, address, body},
+    pacing::Pacer,
     pictures::Pictures,
+    screen::Clock,
     times::Part,
 };
 use ash::{khr, vk};
@@ -17,7 +20,10 @@ use ffxivk_backend::Result;
 use ffxivk_gpu::gpu::{LAYOUT, QUEUE_FAMILY};
 use std::{
     ffi::c_void,
-    sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use windows::{
@@ -30,6 +36,9 @@ use windows::{
     },
     core::{GUID, HRESULT, Interface, implement},
 };
+
+/// Whether there is a window that is the game's. Plugins can have more, which come later.
+static HAS_MAIN: AtomicBool = AtomicBool::new(false);
 
 #[implement(IDXGIVkSwapChain)]
 pub struct Presenter {
@@ -50,10 +59,8 @@ struct Window {
     /// Waiting for the GPU failed, so nobody knows for how long it uses the images that were there. They stay for good, and
     /// so does what belongs to them.
     is_stuck: bool,
-    /// Signalled when an image can be drawn to. One for each frame that can be under way, and one more.
-    acquired: Vec<vk::Semaphore>,
-    presents: usize,
     pictures: Pictures,
+    is_main: bool,
 }
 
 // SAFETY: DXVK's factory only holds the window's handle and counts its references atomically. The lock lets one thread at a
@@ -61,6 +68,8 @@ struct Window {
 unsafe impl Send for Window {}
 
 struct Chain {
+    /// None until everything is there. The thread has to end before the rest.
+    display: Option<Display>,
     chain: vk::SwapchainKHR,
     extent: vk::Extent2D,
     transform: vk::SurfaceTransformFlagBitsKHR,
@@ -69,6 +78,8 @@ struct Chain {
     images: Vec<vk::Image>,
     /// Signalled when the image is ready to be shown. One for each.
     drawn: Vec<vk::Semaphore>,
+    /// Signalled when an image can be drawn to.
+    acquired: Vec<vk::Semaphore>,
 }
 
 /// A window without any area still has a back buffer.
@@ -135,7 +146,7 @@ impl Presenter {
         // SAFETY: the caller guarantees it.
         let factory = unsafe { IDXGIVkSurfaceFactory::from_raw_borrowed(&surfaces) };
         let factory = factory.ok_or("no factory for surfaces")?.clone();
-        let mut window = Window {
+        let window = Window {
             back_buffer: back_buffer(&description)?,
             description,
             // SAFETY: as above.
@@ -145,14 +156,9 @@ impl Presenter {
             swap_chains: khr::swapchain::Device::load(gpu.instance(), gpu.device()),
             chain: None,
             is_stuck: false,
-            acquired: Vec::new(),
-            presents: 0,
             pictures: Pictures::new(),
+            is_main: !HAS_MAIN.swap(true, Ordering::Relaxed),
         };
-        // If one fails, the window frees the others.
-        for _ in 0..=ffxivk_backend::device::FRAMES {
-            window.acquired.push(semaphore()?);
-        }
         Ok(Self {
             adapter,
             window: Mutex::new(window),
@@ -193,14 +199,29 @@ const fn is_srgb_format(format: vk::Format) -> bool {
 }
 
 impl Window {
-    /// Waits for the GPU, and frees the images.
+    /// Waits until the last frame was given to the window and the GPU is done, and frees the images.
     fn drop_chain(&mut self) {
-        let Some(chain) = self.chain.take() else {
+        let Some(mut chain) = self.chain.take() else {
             return;
         };
+        let display = chain.display.take();
+        let unused = display.into_iter().flat_map(Display::end).map(|semaphore| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(semaphore)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        });
+        let unused: Vec<_> = unused.collect();
+        let nothing = [vk::SubmitInfo2::default().wait_semaphore_infos(&unused)];
         let gpu = live().device.gpu;
-        // SAFETY: nobody else uses the queue in the meantime.
-        let waited = unsafe { gpu.device().queue_wait_idle(*gpu.queue()) };
+        // SAFETY: nobody else uses the queue in the meantime. The semaphores are those of images that the window gave, so they
+        // are signalled or will be, and nothing else waits for them.
+        let waited = unsafe {
+            let queue = gpu.queue();
+            let submitted = gpu
+                .device()
+                .queue_submit2(*queue, &nothing, vk::Fence::null());
+            submitted.and_then(|()| gpu.device().queue_wait_idle(*queue))
+        };
         if let Err(error) = waited {
             live().lose(&error);
             // A lost device does nothing any more.
@@ -213,12 +234,12 @@ impl Window {
     }
 
     /// # Safety
-    /// The GPU does not use it.
+    /// Neither the GPU nor a thread uses it.
     unsafe fn destroy(&self, chain: Chain) {
         // SAFETY: the caller guarantees it.
         unsafe {
             self.swap_chains.destroy_swapchain(chain.chain, None);
-            for semaphore in chain.drawn {
+            for semaphore in chain.drawn.into_iter().chain(chain.acquired) {
                 live()
                     .device
                     .gpu
@@ -372,8 +393,13 @@ impl Window {
             } else {
                 limits.max_image_count
             };
-            // With the least that works, every frame can have to wait until the screen is done with an image.
-            let images = limits.min_image_count.saturating_add(1).max(3).min(most);
+            // The screen decides already if frames wait for it.
+            let is_paced = self.is_main && mode != vk::PresentModeKHR::FIFO;
+            // With the least that works, every frame can have to wait until the screen is done with an image. One that is held
+            // back has another one, and so has the one after it.
+            let images =
+                limits.min_image_count.saturating_add(1).max(3) + if is_paced { 2 } else { 0 };
+            let images = images.min(most);
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(surface)
                 .min_image_count(images)
@@ -386,17 +412,45 @@ impl Window {
                 .composite_alpha(alpha)
                 .present_mode(mode)
                 .clipped(true);
+            let clock = if self.is_main { Clock::new() } else { None };
+            let clock = clock.filter(|clock| clock.can(surface));
+            let timed = clock.and_then(|clock| {
+                let info = info.flags(Clock::FLAGS);
+                let chain = self.swap_chains.create_swapchain(&info, None).ok()?;
+                Some((chain, clock.watch(chain)))
+            });
+            let (chain, watch) = match timed {
+                Some(timed) => timed,
+                None => (self.swap_chains.create_swapchain(&info, None)?, None),
+            };
             let mut made = Chain {
-                chain: self.swap_chains.create_swapchain(&info, None)?,
+                display: None,
+                chain,
                 extent,
                 transform: limits.current_transform,
                 waits_for_screen,
                 images: Vec::new(),
                 drawn: Vec::new(),
+                acquired: Vec::new(),
             };
-            if let Err(error) = self.fill(&mut made) {
-                self.destroy(made);
-                return Err(error);
+            let filled = self.fill(&mut made).and_then(|()| {
+                Ok(Display::start(Shown {
+                    swap_chains: self.swap_chains.clone(),
+                    chain,
+                    acquired: made.acquired.iter().copied().collect(),
+                    timeline: live().state().submitter.timeline(),
+                    pacer: is_paced.then(Pacer::new),
+                    watch,
+                    ahead: 0,
+                    fits: true,
+                })?)
+            });
+            match filled {
+                Ok(display) => made.display = Some(display),
+                Err(error) => {
+                    self.destroy(made);
+                    return Err(error);
+                }
             }
             log::write(format_args!(
                 "{} images of {}x{}, {:?}, {mode:?}",
@@ -416,41 +470,42 @@ impl Window {
         for _ in &chain.images {
             chain.drawn.push(semaphore()?);
         }
+        for _ in 0..SEMAPHORES {
+            chain.acquired.push(semaphore()?);
+        }
         Ok(())
     }
 
-    /// The number of the next image, the semaphore that says when it can be used, and whether it still fits the window.
-    /// `None` if that has no size.
-    fn acquire(&mut self, waits_for_screen: bool) -> Result<Option<(usize, vk::Semaphore, bool)>> {
-        let fits = |chain: &Chain| chain.waits_for_screen == waits_for_screen;
-        if !self.chain.as_ref().is_some_and(fits) {
+    /// The next image. `None` if there is none now.
+    fn image(&mut self, waits_for_screen: bool) -> Result<Option<Image>> {
+        let suits = |chain: &Chain| chain.waits_for_screen == waits_for_screen;
+        if !self.chain.as_ref().is_some_and(suits) {
             self.make_chain(waits_for_screen)?;
         }
-        self.presents += 1;
-        let acquired = self.acquired[self.presents % self.acquired.len()];
         // A window can change its size again and again, but not that quickly.
         const TRIES: usize = 3;
         for _ in 0..TRIES {
-            let Some(chain) = &self.chain else {
+            let Some(display) = self.chain.as_ref().and_then(|chain| chain.display.as_ref()) else {
+                // The window has no size.
                 return Ok(None);
             };
-            // SAFETY: the GPU is done with the present that had this semaphore, because fewer frames can be under way.
-            let next = unsafe {
-                self.swap_chains.acquire_next_image(
-                    chain.chain,
-                    u64::MAX,
-                    acquired,
-                    vk::Fence::null(),
-                )
-            };
-            match next {
-                Ok((index, is_loose)) => return Ok(Some((index as usize, acquired, !is_loose))),
+            match display.image() {
+                Ok(next) => {
+                    if next.is_none() {
+                        log::once("a window keeps all its images, so frames are not shown");
+                    }
+                    return Ok(next);
+                }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.make_chain(waits_for_screen)?,
                 Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
                     self.drop_surface();
                     self.make_chain(waits_for_screen)?;
                 }
-                Err(error) => return Err(error.into()),
+                // The next frame gets new images.
+                Err(error) => {
+                    self.drop_chain();
+                    return Err(error.into());
+                }
             }
         }
         Ok(None)
@@ -468,7 +523,7 @@ impl Window {
         // SAFETY: this adds no commands.
         unsafe { live().state().submit(|_| Ok(()), &[], &[]) }?;
         let start = Instant::now();
-        let next = match self.acquire(waits_for_screen) {
+        let next = match self.image(waits_for_screen) {
             Ok(next) => next,
             Err(error) if live().is_loss(&*error) || live().problem().is_some() => {
                 return Err(error);
@@ -484,8 +539,12 @@ impl Window {
         };
         let mut state = live().state();
         state.submitter.times.add(Part::Image, start);
-        let gpu = live().device.gpu;
-        let Some(((index, acquired, fits), chain)) = next.zip(self.chain.as_ref()) else {
+        let begun = if self.is_main {
+            state.beginnings.take()
+        } else {
+            None
+        };
+        let Some((image, chain)) = next.zip(self.chain.as_ref()) else {
             return state.end_frame();
         };
         let from = vk::Extent2D {
@@ -498,43 +557,31 @@ impl Window {
                 blit(
                     commands,
                     (texture.image(), from),
-                    (chain.images[index], chain.extent),
+                    (chain.images[image.index], chain.extent),
                 )
             };
             Ok(())
         };
-        let drawn = chain.drawn[index];
+        let drawn = chain.drawn[image.index];
         let waits = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(acquired)
+            .semaphore(image.acquired)
             .stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)];
         let signals = [vk::SemaphoreSubmitInfo::default()
             .semaphore(drawn)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         // SAFETY: the commands are valid, and the semaphores are used once.
-        let shown = unsafe {
-            state.submit(record, &waits, &signals)?;
-            let (chains, indices, waits) = ([chain.chain], [index as u32], [drawn]);
-            let info = vk::PresentInfoKHR::default()
-                .wait_semaphores(&waits)
-                .swapchains(&chains)
-                .image_indices(&indices);
-            self.swap_chains.queue_present(*gpu.queue(), &info)
-        };
-        match shown {
-            Ok(false) if fits => {}
-            // The next frame gets new images.
-            Ok(_) => {
-                if self.has_changed() {
-                    self.drop_chain();
-                }
-            }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.drop_chain(),
-            Err(vk::Result::ERROR_SURFACE_LOST_KHR) => self.drop_surface(),
-            Err(error @ vk::Result::ERROR_DEVICE_LOST) => return Err(error.into()),
-            Err(error) => {
-                log::once(format_args!("a frame is not shown: {error}"));
-                self.drop_chain();
-            }
+        unsafe { state.submit(record, &waits, &signals) }?;
+        if let Some(display) = &chain.display {
+            display.show(Frame {
+                index: image.index,
+                drawn,
+                number: state.submitted(),
+                begun,
+            });
+        }
+        // The next frame gets new images.
+        if !image.fits && self.has_changed() {
+            self.drop_chain();
         }
         state.next_frame()
     }
@@ -628,13 +675,8 @@ unsafe fn blit(
 impl Drop for Window {
     fn drop(&mut self) {
         self.drop_surface();
-        if self.is_stuck {
-            return;
-        }
-        let gpu = live().device.gpu;
-        for semaphore in self.acquired.drain(..) {
-            // SAFETY: nothing uses it any more, because dropping the images waited for the GPU.
-            unsafe { gpu.device().destroy_semaphore(semaphore, None) };
+        if self.is_main {
+            HAS_MAIN.store(false, Ordering::Relaxed);
         }
     }
 }

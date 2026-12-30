@@ -10,6 +10,7 @@ mod context;
 mod control;
 mod deferred;
 mod device;
+mod display;
 mod dlss;
 mod engine;
 mod immediate;
@@ -19,8 +20,10 @@ mod listing;
 mod live;
 mod log;
 mod objects;
+mod pacing;
 mod pictures;
 mod present;
+mod screen;
 mod submit;
 mod system;
 mod times;
@@ -142,6 +145,7 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
             Err(error) => log::write(format_args!("lists of DLLs are not all faster: {error}")),
         }
     }
+    pacing::turn(pacing::is_wanted());
     if let Err(error) = control::start() {
         log::write(format_args!("nothing can be changed from outside: {error}"));
     }

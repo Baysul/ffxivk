@@ -30,8 +30,13 @@ pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 pub const QUERY_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
 pub const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
+pub const QUERY_RESOURCE_REQUIREMENTS: u64 = 0x0001_000A;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
 pub const CREATE_FRAME_GENERATION: u64 = 0x0002_0001;
+pub const CONFIGURE_FRAME_GENERATION: u64 = 0x0002_0002;
+pub const DISPATCH_FRAME_GENERATION: u64 = 0x0002_0003;
+pub const DISPATCH_FRAME_GENERATION_PREPARE: u64 = 0x0002_000C;
+pub const CREATE_FRAME_GENERATION_VERSION: u64 = 0x0002_000E;
 pub const CREATE_BACKEND_VK: u64 = 0x0100_0003;
 pub const QUERY_VERSIONS: u64 = 4;
 pub const OVERRIDE_VERSION: u64 = 5;
@@ -39,6 +44,8 @@ pub const QUERY_PROVIDER_VERSION: u64 = 6;
 
 /// The API version these bindings were written against: 4.1.2.
 pub const UPSCALER_VERSION: u32 = 4 << 22 | 1 << 12 | 2;
+/// 4.0.2
+pub const FRAME_GENERATION_VERSION: u32 = 4 << 22 | 2;
 
 pub mod create_flags {
     pub const HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
@@ -61,6 +68,18 @@ pub mod dispatch_flags {
     pub const SRGB: u32 = 1 << 1;
 }
 
+/// For [`CreateFrameGeneration`].
+pub mod generation_flags {
+    pub const DISPLAY_RESOLUTION_MOTION: u32 = 1 << 1;
+    pub const JITTERED_MOTION: u32 = 1 << 2;
+    pub const DEPTH_INVERTED: u32 = 1 << 3;
+    pub const DEPTH_INFINITE: u32 = 1 << 4;
+    pub const DEBUG_CHECKING: u32 = 1 << 6;
+
+    /// For the dispatches: the library leaves the swap chain alone.
+    pub const NO_SWAP_CHAIN: u32 = 1 << 3;
+}
+
 pub mod state {
     pub const UNORDERED_ACCESS: u32 = 1 << 1;
     pub const COMPUTE_READ: u32 = 1 << 2;
@@ -70,6 +89,7 @@ pub mod format {
     use ash::vk::Format;
 
     pub const R16G16B16A16_FLOAT: u32 = 4;
+    pub const R8G8B8A8_UNORM: u32 = 10;
     pub const R16G16_FLOAT: u32 = 18;
     pub const R32_FLOAT: u32 = 28;
 
@@ -79,7 +99,7 @@ pub mod format {
             Format::R32G32B32A32_SFLOAT => 3,
             Format::R16G16B16A16_SFLOAT => R16G16B16A16_FLOAT,
             Format::R32G32_SFLOAT => 6,
-            Format::R8G8B8A8_UNORM => 10,
+            Format::R8G8B8A8_UNORM => R8G8B8A8_UNORM,
             Format::R8G8B8A8_SRGB => 12,
             Format::B8G8R8A8_UNORM => 14,
             Format::B8G8R8A8_SRGB => 15,
@@ -190,6 +210,20 @@ pub struct QueryProviderVersion {
     pub name: *const c_char,
 }
 
+/// Bits of what an upscaler reads.
+pub mod inputs {
+    pub const REACTIVE: u64 = 1 << 4;
+    pub const TRANSPARENCY_AND_COMPOSITION: u64 = 1 << 5;
+}
+
+#[repr(C)]
+pub struct QueryResourceRequirements {
+    pub header: Header,
+    /// Both of [`inputs`]
+    pub required: u64,
+    pub optional: u64,
+}
+
 #[repr(C)]
 pub struct QueryJitterPhaseCount {
     pub header: Header,
@@ -281,6 +315,105 @@ pub struct DispatchUpscale {
     pub flags: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[repr(C)]
+pub struct CreateFrameGeneration {
+    pub header: Header,
+    /// [`generation_flags`]
+    pub flags: u32,
+    pub display_size: Dimensions,
+    pub max_render_size: Dimensions,
+    /// [`format`]
+    pub format: u32,
+}
+
+#[repr(C)]
+pub struct CreateFrameGenerationVersion {
+    pub header: Header,
+    pub version: u32,
+}
+
+/// For every frame, before the dispatches for it.
+#[repr(C)]
+pub struct ConfigureFrameGeneration {
+    pub header: Header,
+    pub swap_chain: *mut c_void,
+    pub present_callback: *const c_void,
+    pub present_argument: *mut c_void,
+    pub generation_callback: *const c_void,
+    pub generation_argument: *mut c_void,
+    pub is_on: bool,
+    pub is_async: bool,
+    /// The finished picture without the UI. Where it differs from the one with it, there is UI.
+    pub without_ui: Resource,
+    pub flags: u32,
+    pub only_generated: bool,
+    pub area: Rect,
+    /// One more for each frame. Anything else starts without a history.
+    pub frame: u64,
+}
+
+/// Has the depth and the motion of a frame.
+#[repr(C)]
+pub struct DispatchFrameGenerationPrepare {
+    pub header: Header,
+    pub frame: u64,
+    pub flags: u32,
+    pub command_buffer: vk::CommandBuffer,
+    pub render_size: Dimensions,
+    pub jitter: Coords,
+    pub motion_vector_scale: Coords,
+    /// Milliseconds.
+    pub frame_time_delta: f32,
+    pub reset: bool,
+    pub camera_near: f32,
+    pub camera_far: f32,
+    /// Radians.
+    pub camera_fov_vertical: f32,
+    pub view_space_to_meters: f32,
+    pub depth: Resource,
+    pub motion_vectors: Resource,
+    pub camera_position: [f32; 3],
+    pub camera_up: [f32; 3],
+    pub camera_right: [f32; 3],
+    pub camera_forward: [f32; 3],
+}
+
+/// Makes the frame between the last one and this one.
+#[repr(C)]
+pub struct DispatchFrameGeneration {
+    pub header: Header,
+    pub command_buffer: vk::CommandBuffer,
+    pub color: Resource,
+    pub outputs: [Resource; 4],
+    pub count: u32,
+    pub reset: bool,
+    /// 0 is sRGB.
+    pub transfer: u32,
+    pub luminance: [f32; 2],
+    pub area: Rect,
+    pub frame: u64,
+}
+
+const _: () = {
+    assert!(size_of::<CreateFrameGeneration>() == 40);
+    assert!(core::mem::offset_of!(ConfigureFrameGeneration, without_ui) == 64);
+    assert!(core::mem::offset_of!(ConfigureFrameGeneration, area) == 120);
+    assert!(size_of::<ConfigureFrameGeneration>() == 144);
+    assert!(core::mem::offset_of!(DispatchFrameGenerationPrepare, depth) == 88);
+    assert!(size_of::<DispatchFrameGenerationPrepare>() == 232);
+    assert!(core::mem::offset_of!(DispatchFrameGeneration, count) == 264);
+    assert!(size_of::<DispatchFrameGeneration>() == 312);
+};
+
 const _: () = {
     assert!(size_of::<Resource>() == 48);
     assert!(size_of::<CreateUpscale>() == 48);
@@ -293,5 +426,6 @@ const _: () = {
 pub type Context = *mut c_void;
 pub type CreateContext = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
 pub type DestroyContext = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
+pub type Configure = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
 pub type Query = unsafe extern "C" fn(*mut Context, *mut Header) -> u32;
 pub type Dispatch = unsafe extern "C" fn(*mut Context, *const Header) -> u32;

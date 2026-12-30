@@ -12,9 +12,10 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub struct Library {
     create: ffx::CreateContext,
-    destroy: ffx::DestroyContext,
+    pub(crate) destroy: ffx::DestroyContext,
+    pub(crate) configure: ffx::Configure,
     query: ffx::Query,
-    dispatch: ffx::Dispatch,
+    pub(crate) dispatch: ffx::Dispatch,
     _dll: Dll,
 }
 
@@ -25,7 +26,7 @@ pub struct Version {
     pub name: String,
 }
 
-fn check(what: &str, code: u32) -> Result<()> {
+pub(crate) fn check(what: &str, code: u32) -> Result<()> {
     if code == ffx::OK {
         Ok(())
     } else {
@@ -43,6 +44,7 @@ impl Library {
             Ok(Self {
                 create: *dll.get(b"ffxCreateContext\0")?,
                 destroy: *dll.get(b"ffxDestroyContext\0")?,
+                configure: *dll.get(b"ffxConfigure\0")?,
                 query: *dll.get(b"ffxQuery\0")?,
                 dispatch: *dll.get(b"ffxDispatch\0")?,
                 _dll: dll,
@@ -133,14 +135,22 @@ impl Library {
             max_upscale_size: options.display,
             message: options.message,
         };
-        let mut context: Context = ptr::null_mut();
         // SAFETY: the chain lives until the call returns, and the caller guarantees the device.
-        let code = unsafe { (self.create)(&mut context, (&raw mut create).cast(), ptr::null()) };
-        check("the creation of an upscaler", code)?;
+        let context = unsafe { self.context((&raw mut create).cast()) }?;
         Ok(Upscaler {
             library: self,
             context,
         })
+    }
+
+    /// # Safety
+    /// The chain of descriptors is valid, and so is the device in it.
+    pub(crate) unsafe fn context(&self, create: *mut Header) -> Result<Context> {
+        let mut context: Context = ptr::null_mut();
+        // SAFETY: the caller guarantees it.
+        let code = unsafe { (self.create)(&mut context, create, ptr::null()) };
+        check("the creation of an effect", code)?;
+        Ok(context)
     }
 }
 
@@ -178,6 +188,19 @@ impl Upscaler<'_> {
         let code = unsafe { (self.library.query)(&mut self.context, (&raw mut query).cast()) };
         check("the query for jitter", code)?;
         Ok(count)
+    }
+
+    /// What it has to have, and what it uses if it is there. Both are bits of [`ffx::inputs`].
+    pub fn inputs(&mut self) -> Result<(u64, u64)> {
+        let mut query = ffx::QueryResourceRequirements {
+            header: Header::new(ffx::QUERY_RESOURCE_REQUIREMENTS),
+            required: 0,
+            optional: 0,
+        };
+        // SAFETY: the library only writes to the query.
+        let code = unsafe { (self.library.query)(&mut self.context, (&raw mut query).cast()) };
+        check("the query for inputs", code)?;
+        Ok((query.required, query.optional))
     }
 
     /// Records the work for one frame. It binds descriptors and pipelines of its own.

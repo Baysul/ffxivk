@@ -144,6 +144,10 @@ impl Submitter {
         })
     }
 
+    pub const fn timeline(&self) -> vk::Semaphore {
+        self.timeline
+    }
+
     fn commands(&mut self) -> Result<Commands> {
         let device = self.device.gpu.device();
         // SAFETY: the GPU is done with the idle ones, and nobody else has them.

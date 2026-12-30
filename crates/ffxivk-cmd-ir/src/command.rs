@@ -364,6 +364,30 @@ pub struct Query {
 
 layout!(Query, size 0x18, { query @ 0x08, action @ 0x10 });
 
+/// Copies a texture to one that the CPU can read. A thread of the engine writes that to the last path.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SaveTextureToFile {
+    pub tag: i32,
+    /// [`Self::JPEG`] or [`Self::PNG`]. The engine writes nothing for others.
+    pub format: u32,
+    pub texture: Address,
+    /// The engine sets the lowest bit, but nothing here reads it.
+    pub flags: u16,
+    /// Kept for `done`.
+    pub value: u16,
+    pub _pad_14: u32,
+    /// Called at the end, or null.
+    pub done: Address,
+}
+
+impl SaveTextureToFile {
+    pub const JPEG: u32 = 1;
+    pub const PNG: u32 = 3;
+}
+
+layout!(SaveTextureToFile, size 0x20, { format @ 0x04, texture @ 0x08, flags @ 0x10, value @ 0x12, done @ 0x18 });
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SetSaveTextureFilePath {

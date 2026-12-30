@@ -2,7 +2,7 @@
 //! `FFXIVK_TIMES=gpu`, it gets one every second, and the steps that the GPU spends the most time on. Both can also change while
 //! the game runs, see [`control`](crate::control).
 
-use crate::{control, log};
+use crate::{control, log, screen::seen};
 use ffxivk_backend::{Device, device::FRAMES, pipelines::take_waits};
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,7 @@ impl Times {
         let current = std::mem::take(&mut self.current);
         if let Some(wanted) = control::next() {
             wanted.choose_engine();
+            wanted.choose_pacing();
             let has_steps = wanted.has_gpu_times || has_steps_from_start();
             self.device.gpu_times.turn(has_steps);
             self.is_watched = wanted.is_watched;
@@ -148,6 +149,9 @@ impl Times {
                 list(self.longest.1),
                 milliseconds(waited),
             ));
+            if let Some(seen) = seen().take(elapsed) {
+                log::write(seen);
+            }
             let steps = self.device.gpu_times.take();
             if !steps.is_empty() {
                 let all = steps.iter().map(|(_, sum)| sum.nanoseconds).sum::<u64>();
@@ -171,5 +175,6 @@ impl Times {
         self.frames.clear();
         self.parts = Parts::default();
         self.longest = Default::default();
+        seen().take(Duration::ZERO);
     }
 }

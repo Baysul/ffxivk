@@ -5,6 +5,7 @@ use crate::{
     immediate::Immediate,
     listener, log,
     objects::{Pointers, QueryObject},
+    pacing::Beginnings,
     submit::Submitter,
     times::Part,
     tones::Tones,
@@ -158,6 +159,7 @@ pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
         tones: Tones::default(),
         failed_tones: false,
         has_ended_query: false,
+        beginnings: Beginnings::new(),
     };
     let live = Live {
         device,
@@ -230,6 +232,7 @@ pub struct State {
     pub failed_tones: bool,
     /// Whether a query ended that is not submitted yet.
     has_ended_query: bool,
+    pub beginnings: Beginnings,
 }
 
 impl State {
@@ -378,6 +381,11 @@ impl State {
         });
         self.frames[self.frame] = number.inspect_err(|error| live().lose(&**error))?;
         Ok(())
+    }
+
+    /// The number that the GPU's timeline has once it is done with what was submitted last.
+    pub fn submitted(&self) -> u64 {
+        self.frames[self.frame]
     }
 
     /// Submits what there is if somebody can be waiting for a query in it.
@@ -746,6 +754,7 @@ pub unsafe extern "system" fn execute_commands(
         return;
     }
     state.has_queue = true;
+    state.beginnings.queue(start);
     let mut queued = Queued {
         state: Some(state),
         context,

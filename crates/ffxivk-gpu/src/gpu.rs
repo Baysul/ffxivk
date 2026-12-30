@@ -32,6 +32,13 @@ const OPTIONAL: [&CStr; 3] = [
     ext::memory_budget::NAME,
 ];
 
+/// What says when a frame was really on the screen, and what that needs.
+const TIMING: [&CStr; 3] = [
+    khr::present_id2::NAME,
+    khr::calibrated_timestamps::NAME,
+    ext::present_timing::NAME,
+];
+
 /// The one layout that images are in for as long as they exist. It allows every use, so nobody has to keep track.
 pub const LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
@@ -78,6 +85,7 @@ pub struct Gpu {
     timestamp_period: f32,
     has_derivatives: bool,
     has_budget: bool,
+    has_present_timing: bool,
     depth_bias: ext::depth_bias_control::Device,
     maintenance5: khr::maintenance5::Device,
     /// Vulkan lets one thread at a time use it.
@@ -198,6 +206,11 @@ impl Gpu {
         self.has_derivatives
     }
 
+    /// Whether windows can say when a frame was on the screen (`VK_EXT_present_timing`). Not every window can.
+    pub fn has_present_timing(&self) -> bool {
+        self.has_present_timing
+    }
+
     /// What the GPU's clock says, in nanoseconds.
     pub fn nanoseconds(&self, ticks: u64) -> u64 {
         (ticks as f64 * f64::from(self.timestamp_period)) as u64
@@ -219,7 +232,16 @@ impl Gpu {
             let app = vk::ApplicationInfo::default()
                 .api_version(API_VERSION)
                 .engine_name(ENGINE);
-            let names = if presents { &PRESENTING[..] } else { &[] };
+            let mut names = Vec::new();
+            let mut can_ask_surfaces = false;
+            if presents {
+                names.extend(PRESENTING);
+                let available = entry.enumerate_instance_extension_properties(None)?;
+                let mut available = available.iter().map(|one| one.extension_name_as_c_str());
+                can_ask_surfaces =
+                    available.any(|one| one == Ok(khr::get_surface_capabilities2::NAME));
+                names.extend(can_ask_surfaces.then_some(khr::get_surface_capabilities2::NAME));
+            }
             let names: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
             let instance = entry.create_instance(
                 &vk::InstanceCreateInfo::default()
@@ -246,6 +268,10 @@ impl Gpu {
             }
             let [has_derivatives, has_matrices, has_budget] = OPTIONAL.map(has);
             names.extend(OPTIONAL.into_iter().filter(|name| has(name)));
+            let mut has_present_timing = can_ask_surfaces && TIMING.iter().all(|name| has(name));
+            if has_present_timing {
+                names.extend(TIMING);
+            }
 
             let mut heaps =
                 vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(true);
@@ -279,6 +305,8 @@ impl Gpu {
             // The extension of all makers kept the structure of the one that was NVIDIA's.
             let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
             let mut matrices = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            let mut ids = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+            let mut timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push(&mut v11)
                 .push(&mut v12)
@@ -288,6 +316,9 @@ impl Gpu {
             }
             if has_matrices {
                 features = features.push(&mut matrices);
+            }
+            if has_present_timing {
+                features = features.push(&mut ids).push(&mut timing);
             }
             instance.get_physical_device_features2(physical, &mut features);
 
@@ -310,6 +341,7 @@ impl Gpu {
                 // `push` panics when the structure has a chain of its own.
                 .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
+            has_present_timing &= ids.present_id2 != 0 && timing.present_timing != 0;
             let has_derivatives =
                 has_derivatives && derivatives.compute_derivative_group_quads != 0;
 
@@ -332,6 +364,7 @@ impl Gpu {
                 timestamp_period,
                 has_derivatives,
                 has_budget,
+                has_present_timing,
                 depth_bias: ext::depth_bias_control::Device::load(&instance, &device),
                 maintenance5: khr::maintenance5::Device::load(&instance, &device),
                 queue: Mutex::new(device.get_device_queue(QUEUE_FAMILY, 0)),

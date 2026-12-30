@@ -2,6 +2,7 @@
 //!
 //! The input is a still, smooth synthetic image, so the right output is known.
 
+mod between;
 mod gpu;
 
 use ash::vk;
@@ -148,6 +149,12 @@ fn bench(
     };
     // SAFETY: the device outlives this function, and has the extensions if the GPU does.
     let mut upscaler = unsafe { library.upscaler(gpu.context(), &options) }?;
+    match upscaler.inputs() {
+        Ok((required, optional)) => {
+            println!("    inputs: {required:#b} required, {optional:#b} optional");
+        }
+        Err(error) => println!("    inputs: {error}"),
+    }
     let images = images(gpu, render, display)?;
     let result = frames(&mut upscaler, gpu, &images, count);
     // Every run has finished, so nothing uses it.
@@ -237,7 +244,7 @@ fn frames(
 
 fn main() -> Result<ExitCode> {
     let path = env::args_os().nth(1).ok_or(
-        "usage: ffxivk-fsr-bench <amd_fidelityfx_upscaler_vk.dll> [list | check | case filter]",
+        "usage: ffxivk-fsr-bench <amd_fidelityfx_upscaler_vk.dll> [list | check | between [frames] | case filter]",
     )?;
     let filter = env::args().nth(2).unwrap_or_default();
     // SAFETY: the user names a FidelityFX library.
@@ -256,6 +263,10 @@ fn main() -> Result<ExitCode> {
             }
         }
         return Ok(ExitCode::SUCCESS);
+    }
+    if filter == "between" {
+        let frames = env::args().nth(3).and_then(|count| count.parse().ok());
+        return between::run(&library, &gpu, frames.unwrap_or(FRAMES).max(2));
     }
     // SAFETY: the device is alive.
     let versions = unsafe { library.versions(&gpu.context(), ffx::CREATE_UPSCALE) }?;
