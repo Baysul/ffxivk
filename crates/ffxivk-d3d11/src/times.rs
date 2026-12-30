@@ -1,6 +1,9 @@
 //! Where the time goes. The log gets a line about the render thread every few seconds, unless `FFXIVK_TIMES=0` is set. With
 //! `FFXIVK_TIMES=gpu`, it gets one every second, and the steps that the GPU spends the most time on. Both can also change while
 //! the game runs, see [`control`](crate::control).
+//!
+//! An average hides what makes a game feel rough, so there is also the 1 % low: the rate of the slowest 1 % of the frames. While
+//! somebody measures, the log has the time of each frame, so that they can work it out for longer than a line.
 
 use crate::{control, log, screen::seen};
 use ffxivk_backend::{Device, device::FRAMES, pipelines::take_waits};
@@ -135,14 +138,22 @@ impl Times {
                 list(self.parts.map(|time| time / count)),
                 milliseconds(elapsed) / frames,
             ));
+            if self.is_watched {
+                let each = self.frames.iter();
+                let each = each.map(|took| format!("{:.2}", milliseconds(*took)));
+                let each = each.collect::<Vec<_>>().join(" ");
+                log::write(format_args!("each took, in ms: {each}"));
+            }
             self.frames.sort_unstable();
             let at =
                 |share: f64| self.frames[((frames * share) as usize).min(self.frames.len() - 1)];
             let half = at(0.5);
             let slow = self.frames.iter().filter(|took| **took > half * 2).count();
+            let slowest = &self.frames[self.frames.len() * 99 / 100..];
+            let low = slowest.len() as f64 / slowest.iter().sum::<Duration>().as_secs_f64();
             let (waits, waited) = take_waits();
             log::write(format_args!(
-                "half of them under {:.2} ms, 99 % under {:.2}, {slow} took twice as long as that half; the longest {:.2}: {}; {waits} waits for pipelines, {:.1} ms",
+                "half of them under {:.2} ms, 99 % under {:.2}, {slow} took twice as long as that half; the longest {:.2}: {}; {waits} waits for pipelines, {:.1} ms; 1 % low {low:.1} fps",
                 milliseconds(half),
                 milliseconds(at(0.99)),
                 milliseconds(self.longest.0),

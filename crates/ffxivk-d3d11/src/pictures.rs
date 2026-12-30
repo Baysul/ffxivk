@@ -27,7 +27,9 @@ pub struct Pictures {
 impl Pictures {
     pub fn new() -> Self {
         Self {
-            folder: std::env::var_os("FFXIVK_PICTURES").map(PathBuf::from),
+            folder: std::env::var_os("FFXIVK_PICTURES")
+                .filter(|folder| !folder.is_empty())
+                .map(PathBuf::from),
             last: Instant::now(),
             copy: None,
             count: 0,
