@@ -88,6 +88,7 @@ pub struct Gpu {
     has_budget: bool,
     has_present_timing: bool,
     can_adopt: bool,
+    slot: Option<String>,
     depth_bias: ext::depth_bias_control::Device,
     maintenance5: khr::maintenance5::Device,
     /// Vulkan lets one thread at a time use it.
@@ -140,6 +141,23 @@ unsafe fn describe(
     unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
     let properties = properties.properties;
     (properties, v11.device_uuid)
+}
+
+/// # Safety
+/// The device is one of this instance, and has `VK_EXT_pci_bus_info`.
+unsafe fn slot(instance: &Instance, physical: vk::PhysicalDevice) -> String {
+    let mut place = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut place);
+    // SAFETY: the caller guarantees it.
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    let vk::PhysicalDevicePCIBusInfoPropertiesEXT {
+        pci_domain,
+        pci_bus,
+        pci_device,
+        pci_function,
+        ..
+    } = place;
+    format!("{pci_domain:04x}:{pci_bus:02x}:{pci_device:02x}.{pci_function:x}")
 }
 
 /// What a device has in common with itself in other instances, whatever it is called there.
@@ -216,6 +234,11 @@ impl Gpu {
     /// Whether images can have memory of another process (`VK_KHR_external_memory_win32`).
     pub fn can_adopt(&self) -> bool {
         self.can_adopt
+    }
+
+    /// The slot that the GPU is in, as Linux writes it: `0000:0b:00.0`.
+    pub fn slot(&self) -> Option<&str> {
+        self.slot.as_deref()
     }
 
     /// What the GPU's clock says, in nanoseconds.
@@ -373,6 +396,7 @@ impl Gpu {
                 has_budget,
                 has_present_timing,
                 can_adopt,
+                slot: has(ext::pci_bus_info::NAME).then(|| slot(&instance, physical)),
                 depth_bias: ext::depth_bias_control::Device::load(&instance, &device),
                 maintenance5: khr::maintenance5::Device::load(&instance, &device),
                 queue: Mutex::new(device.get_device_queue(QUEUE_FAMILY, 0)),

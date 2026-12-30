@@ -2,12 +2,14 @@
 
 use std::{env, path::Path, process::Command};
 
-const SHADERS: [&str; 5] = [
+const SHADERS: [&str; 7] = [
     "depth_copy.vert",
     "depth_copy.frag",
     "group_counts.comp",
     "to_linear.comp",
     "from_linear.comp",
+    "triangles.vert",
+    "triangles.frag",
 ];
 
 fn main() {

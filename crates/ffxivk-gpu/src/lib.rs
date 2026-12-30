@@ -11,3 +11,4 @@ pub mod light;
 pub mod memory;
 pub mod pipeline;
 pub mod pool;
+pub mod triangles;
