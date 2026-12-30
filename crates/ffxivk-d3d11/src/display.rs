@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -24,9 +24,16 @@ const ASK_EVERY: u32 = 4;
 /// How long to wait for an image, in nanoseconds, before looking whether anybody still wants it.
 const IMPATIENT: u64 = 50_000_000;
 /// How long the render thread waits for an image. A window that nobody can see can keep all it has.
-const PATIENCE: Duration = Duration::from_millis(200);
-/// After as many nanoseconds, a frame is given to the window even if the GPU is not done with it.
-const LONG: u64 = 1_000_000_000;
+pub const PATIENCE: Duration = Duration::from_millis(200);
+/// The same for the second image of a frame, which is only for the one in between. While the GPU is the limit, there is a new one
+/// for each that is shown, so the second comes half a frame's time after the first.
+pub const BRIEF: Duration = Duration::from_millis(25);
+/// How long the thread waits for an image, in nanoseconds, if there can be a frame to show at any time.
+const GLANCE: u64 = 1_000_000;
+/// After this long, a frame is given to the window even if the GPU is not done with it.
+const LONG: Duration = Duration::from_secs(1);
+/// How long the thread waits before it looks around again.
+const STEP: Duration = Duration::from_micros(500);
 
 /// An image that can be drawn to.
 pub struct Image {
@@ -44,8 +51,18 @@ pub struct Frame {
     pub drawn: vk::Semaphore,
     /// What the submitter's timeline says by then.
     pub number: u64,
-    /// When the game began with it, if that is known.
+    /// When the game began with it, if that is known. For one in between, that is half of the way from the last one.
     pub begun: Option<Instant>,
+    pub place: Place,
+}
+
+/// Whether the frame has one in between before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Alone,
+    /// It is the one in between itself.
+    Between,
+    After,
 }
 
 /// The thread that has a swap chain. It says which image is drawn to next, and shows it afterwards.
@@ -57,16 +74,17 @@ pub struct Display {
     thread: Option<JoinHandle<()>>,
 }
 
-/// The most images that the render thread has, or can have at once.
-const AHEAD: usize = 2;
-/// How many [`Shown::acquired`] there have to be: one for each frame that the GPU can be working on, and those.
+/// For how many frames the render thread has images, or can have them at once.
+pub const AHEAD: usize = 2;
+/// How many [`Shown::acquired`] there have to be for each image that a frame needs: one for each frame that the GPU can be
+/// working on, and those.
 pub const SEMAPHORES: usize = ffxivk_backend::device::FRAMES as usize + AHEAD;
 
 /// What the thread needs.
 pub struct Shown {
     pub swap_chains: khr::swapchain::Device,
     pub chain: vk::SwapchainKHR,
-    /// For [`Image::acquired`], as many as [`SEMAPHORES`].
+    /// For [`Image::acquired`], [`SEMAPHORES`] for each image of a frame.
     pub acquired: VecDeque<vk::Semaphore>,
     /// The submitter's.
     pub timeline: vk::Semaphore,
@@ -74,8 +92,12 @@ pub struct Shown {
     pub pacer: Option<Pacer>,
     /// None if the window does not say when it shows frames, or if nobody wants to know.
     pub watch: Option<Watch>,
+    /// How many images each frame can need.
+    pub per_frame: usize,
     /// Images that the render thread has, or can have at once.
     pub ahead: usize,
+    /// Frames that have to wait for the one before them.
+    pub waiting: VecDeque<Frame>,
     /// Whether the images still fit the window.
     pub fits: bool,
 }
@@ -101,10 +123,10 @@ impl Display {
         })
     }
 
-    /// Waits for the next image. `None` if the window keeps them all for too long. After an error there are no more, also if it
-    /// is about showing a frame before.
-    pub fn image(&self) -> Result<Option<Image>, vk::Result> {
-        match self.images.recv_timeout(PATIENCE) {
+    /// Waits for the next image. `None` if the window keeps them all for longer than this. After an error there are no more, also
+    /// if it is about showing a frame before.
+    pub fn image(&self, patience: Duration) -> Result<Option<Image>, vk::Result> {
+        match self.images.recv_timeout(patience) {
             Ok(next) => next.map(Some),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             // It always says why it ends.
@@ -183,41 +205,65 @@ impl Shown {
         // SAFETY: the caller guarantees it, here and below.
         unsafe {
             if self.ahead == 0 {
-                self.offer(images, IMPATIENT)?;
+                self.offer(images, 1, IMPATIENT)?;
                 if self.ahead == 0 {
                     return Ok(true);
                 }
             }
-            let Ok(frame) = frames.recv() else {
-                return Ok(false);
+            if self.waiting.is_empty() {
+                let next = if self.ahead < self.per_frame {
+                    // The render thread can wait for one more, or give a frame that has only one.
+                    self.offer(images, self.per_frame, GLANCE)?;
+                    frames.try_recv()
+                } else {
+                    frames.recv().map_err(|_| TryRecvError::Disconnected)
+                };
+                match next {
+                    Ok(next) => self.waiting.push_back(next),
+                    Err(TryRecvError::Empty) => return Ok(true),
+                    Err(TryRecvError::Disconnected) => return Ok(false),
+                }
+            }
+            let Some(frame) = self.waiting.pop_front() else {
+                return Ok(true);
             };
             self.ahead -= 1;
-            self.offer(images, 0)?;
+            self.offer(images, self.most(), 0)?;
             let mut held = Duration::ZERO;
-            if let Some(until) = self.until(&frame) {
+            if let Some(until) = self.until(&frame, images)? {
                 let start = Instant::now();
-                // The render thread must not have to wait for an image while this frame is held back.
-                let left = until.saturating_duration_since(start + pacing::AWAKE);
-                self.offer(images, left.as_nanos() as u64)?;
-                pacing::wait(until);
+                self.hold(&frame, until, frames, images)?;
                 held = start.elapsed();
+            }
+            if let Some(pacer) = &mut self.pacer {
+                pacer.shown(frame.begun);
             }
             self.fits &= !self.show(&frame, held, asks)?;
         }
         Ok(true)
     }
 
-    /// Lets the render thread have as many images as it may, if the window is done with them after as many nanoseconds.
+    const fn most(&self) -> usize {
+        AHEAD * self.per_frame
+    }
+
+    /// How long to wait for something else, if the render thread can need more images in the meantime.
+    const fn patience(&self) -> Duration {
+        if self.ahead < self.most() { STEP } else { LONG }
+    }
+
+    /// Lets the render thread have as many images as this, if the window is done with them after as many nanoseconds.
     ///
     /// # Safety
     /// As for [`Display::start`].
     unsafe fn offer(
         &mut self,
         images: &Sender<Result<Image, vk::Result>>,
+        count: usize,
         timeout: u64,
     ) -> Result<(), vk::Result> {
         let until = Instant::now() + Duration::from_nanos(timeout);
-        while self.ahead < AHEAD {
+        while self.ahead < count {
             let left = until.saturating_duration_since(Instant::now()).as_nanos() as u64;
             // SAFETY: the caller guarantees it.
             let Some(image) = unsafe { self.acquire(left) }? else {
@@ -226,9 +272,6 @@ impl Shown {
             self.ahead += 1;
             // Nobody listens any more if this is over.
             _ = images.send(Ok(image));
-            if timeout == IMPATIENT {
-                break;
-            }
         }
         Ok(())
     }
@@ -262,22 +305,95 @@ impl Shown {
     /// Waits until the GPU is done with a frame. Returns until when to hold it back.
     ///
     /// # Safety
-    /// The semaphore is alive.
-    unsafe fn until(&mut self, frame: &Frame) -> Option<Instant> {
-        let pacer = self.pacer.as_mut()?;
-        if !pacing::is_on() {
+    /// As for [`Display::start`].
+    unsafe fn until(
+        &mut self,
+        frame: &Frame,
+        images: &Sender<Result<Image, vk::Result>>,
+    ) -> Result<Option<Instant>, vk::Result> {
+        let Some(pacer) = &mut self.pacer else {
+            return Ok(None);
+        };
+        // One in between only makes sense at its time.
+        if frame.place == Place::Alone && !pacing::is_on() {
             pacer.forget();
-            return None;
+            return Ok(None);
         }
+        let start = Instant::now();
+        // SAFETY: the caller guarantees it.
+        while !unsafe { self.is_done(frame, self.patience()) }? {
+            if start.elapsed() > LONG {
+                return Ok(None);
+            }
+            // The render thread must not have to wait for an image until the GPU is done.
+            // SAFETY: as above.
+            unsafe { self.offer(images, self.most(), 0) }?;
+        }
+        // The GPU can be done while the frame before is held back, and then this comes later. That does not make the delay
+        // grow: the frame before was shown after exactly the delay, and this one began later.
+        let pacer = self.pacer.as_mut();
+        Ok(pacer.and_then(|pacer| pacer.ready(frame.begun, frame.place)))
+    }
+
+    /// Whether the GPU is done with a frame, or will be after this long.
+    ///
+    /// # Safety
+    /// As for [`Display::start`].
+    unsafe fn is_done(&self, frame: &Frame, patience: Duration) -> Result<bool, vk::Result> {
         let (semaphores, values) = ([self.timeline], [frame.number]);
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
-        // SAFETY: the caller guarantees it.
-        let waited = unsafe { live().device.gpu.device().wait_semaphores(&info, LONG) };
-        // The GPU can be done while the frame before is held back, and then this comes later. That does not make the delay
-        // grow: the frame before was shown after exactly the delay, and this one began later.
-        waited.ok().and_then(|()| pacer.ready(frame.begun))
+        let patience = patience.as_nanos() as u64;
+        // SAFETY: the caller guarantees the semaphore.
+        match unsafe { live().device.gpu.device().wait_semaphores(&info, patience) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Holds a frame back, but not for longer than until the one after it is ready, too: then frames come faster than they are
+    /// shown, and in the end there would be no more images for the GPU to work on. The one in between still gets its time.
+    ///
+    /// # Safety
+    /// As for [`Display::start`].
+    unsafe fn hold(
+        &mut self,
+        frame: &Frame,
+        mut until: Instant,
+        frames: &Receiver<Frame>,
+        images: &Sender<Result<Image, vk::Result>>,
+    ) -> Result<(), vk::Result> {
+        let least = (frame.place == Place::After).then(|| {
+            let pacer = self.pacer.as_ref();
+            pacer.and_then(|pacer| pacer.after(frame.begun))
+        });
+        let least = least.flatten().unwrap_or_else(Instant::now);
+        while let Some(left) = until.checked_duration_since(Instant::now() + pacing::AWAKE) {
+            self.waiting.extend(frames.try_iter());
+            let later = self
+                .waiting
+                .iter()
+                .find(|later| later.place != Place::After);
+            if least < until
+                && let Some(later) = later
+                // SAFETY: the caller guarantees it.
+                && unsafe { self.is_done(later, Duration::ZERO) }?
+            {
+                until = least;
+                continue;
+            }
+            let step = left.min(STEP);
+            if self.ahead < self.most() {
+                // SAFETY: as above.
+                unsafe { self.offer(images, self.most(), step.as_nanos() as u64) }?;
+            } else {
+                thread::sleep(step);
+            }
+        }
+        pacing::wait(until);
+        Ok(())
     }
 
     /// Gives a frame to the window, after it was held back for this long. Returns whether other images would fit better.

@@ -1,4 +1,4 @@
-//! Frames in between, from AMD's library.
+//! Frames in between, from AMD's library: 3.1.6 is the newest version for a GPU without the units for FSR 4's.
 
 use crate::{
     ffx::{self, Context, Coords, Dimensions, Header, Rect, Resource},
@@ -19,19 +19,6 @@ pub struct Options {
     pub format: u32,
 }
 
-/// Where the camera is and where it looks, in the game's world.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Camera {
-    pub position: [f32; 3],
-    pub up: [f32; 3],
-    pub right: [f32; 3],
-    pub forward: [f32; 3],
-    pub near: f32,
-    pub far: f32,
-    /// Radians.
-    pub fov_vertical: f32,
-}
-
 /// What a frame was drawn with.
 pub struct Scene {
     pub depth: Resource,
@@ -42,18 +29,13 @@ pub struct Scene {
     /// Makes such pixels of the motion vectors.
     pub motion_scale: Coords,
     pub milliseconds: f32,
-    pub camera: Camera,
+    /// If depth is the other way around, the planes swap.
+    pub near: f32,
+    pub far: f32,
+    /// Radians.
+    pub fov_vertical: f32,
     /// What came before has nothing to do with it.
     pub is_new: bool,
-}
-
-pub struct Pictures {
-    /// As it is shown.
-    pub finished: Resource,
-    /// The same without the UI, which must not move with what is behind it.
-    pub without_ui: Resource,
-    /// For the frame before `finished`.
-    pub between: Resource,
 }
 
 /// Has the frames before the current one, so it wants every frame, in order.
@@ -62,6 +44,9 @@ pub struct Generator<'a> {
     context: Context,
     display: Dimensions,
     frame: u64,
+    /// Whether the frame before was prepared and made, too.
+    has_last: bool,
+    is_prepared: bool,
 }
 
 // SAFETY: the library does not care which thread calls it, only that no two do at once.
@@ -111,30 +96,48 @@ impl Library {
             context,
             display: options.display,
             frame: 0,
+            has_last: false,
+            is_prepared: false,
         })
     }
 }
 
 impl Generator<'_> {
-    /// Records what makes the frame between the last one and this one. It binds descriptors and pipelines of its own.
-    ///
-    /// # Safety
-    /// The command buffer is recording, outside of rendering. The images are alive until the GPU is done, in the states that
-    /// they are given with, and nothing else uses them at the same time.
-    pub unsafe fn record(
-        &mut self,
-        command_buffer: vk::CommandBuffer,
-        scene: &Scene,
-        pictures: &Pictures,
-    ) -> Result<()> {
-        self.frame += 1;
-        let flags = ffx::generation_flags::NO_SWAP_CHAIN;
-        let area = Rect {
+    fn area(&self) -> Rect {
+        Rect {
             left: 0,
             top: 0,
             width: self.display.width as i32,
             height: self.display.height as i32,
-        };
+        }
+    }
+
+    /// The next frame starts again, because the one before was left out.
+    pub const fn forget(&mut self) {
+        self.has_last = false;
+        self.is_prepared = false;
+    }
+
+    /// Records what has to be done with the depth and the motion of a frame. `without_ui` is the picture that
+    /// [`Self::generate`] reads later: the finished one without the UI, which must not move with what is behind it.
+    ///
+    /// # Safety
+    /// The command buffer is recording, outside of rendering, and runs before that of [`Self::generate`]. The images are alive
+    /// until the GPU is done, in the states that they are given with, and nothing else uses them at the same time.
+    pub unsafe fn prepare(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        scene: &Scene,
+        without_ui: Resource,
+    ) -> Result<()> {
+        /// The versions that this is for want to know where the camera is and do not use it. They only warn if all is zero.
+        const POSITION: [f32; 3] = [0.0; 3];
+        const UP: [f32; 3] = [0.0, 1.0, 0.0];
+        const RIGHT: [f32; 3] = [1.0, 0.0, 0.0];
+        const FORWARD: [f32; 3] = [0.0, 0.0, -1.0];
+        // If the last frame was left out, this one starts again.
+        self.has_last &= !std::mem::replace(&mut self.is_prepared, true) && !scene.is_new;
+        self.frame += 1;
         let configure = ffx::ConfigureFrameGeneration {
             header: Header::new(ffx::CONFIGURE_FRAME_GENERATION),
             swap_chain: ptr::null_mut(),
@@ -144,59 +147,74 @@ impl Generator<'_> {
             generation_argument: ptr::null_mut(),
             is_on: true,
             is_async: false,
-            without_ui: pictures.without_ui,
-            flags,
+            without_ui,
+            flags: ffx::generation_flags::NO_SWAP_CHAIN,
             only_generated: false,
-            area,
+            area: self.area(),
             frame: self.frame,
         };
         let prepare = ffx::DispatchFrameGenerationPrepare {
             header: Header::new(ffx::DISPATCH_FRAME_GENERATION_PREPARE),
             frame: self.frame,
-            flags,
+            flags: ffx::generation_flags::NO_SWAP_CHAIN,
             command_buffer,
             render_size: scene.size,
             jitter: scene.jitter,
             motion_vector_scale: scene.motion_scale,
             frame_time_delta: scene.milliseconds,
-            reset: scene.is_new,
-            camera_near: scene.camera.near,
-            camera_far: scene.camera.far,
-            camera_fov_vertical: scene.camera.fov_vertical,
+            reset: !self.has_last,
+            camera_near: scene.near,
+            camera_far: scene.far,
+            camera_fov_vertical: scene.fov_vertical,
             view_space_to_meters: 1.0,
             depth: scene.depth,
             motion_vectors: scene.motion,
-            camera_position: scene.camera.position,
-            camera_up: scene.camera.up,
-            camera_right: scene.camera.right,
-            camera_forward: scene.camera.forward,
-        };
-        let generate = ffx::DispatchFrameGeneration {
-            header: Header::new(ffx::DISPATCH_FRAME_GENERATION),
-            command_buffer,
-            color: pictures.finished,
-            outputs: [
-                pictures.between,
-                Resource::NONE,
-                Resource::NONE,
-                Resource::NONE,
-            ],
-            count: 1,
-            reset: scene.is_new,
-            transfer: 0,
-            luminance: [0.0, 1.0],
-            area,
-            frame: self.frame,
+            camera_position: POSITION,
+            camera_up: UP,
+            camera_right: RIGHT,
+            camera_forward: FORWARD,
         };
         // SAFETY: the caller guarantees it.
         unsafe {
             let code = (self.library.configure)(&mut self.context, (&raw const configure).cast());
             check("the settings for a frame in between", code)?;
             let code = (self.library.dispatch)(&mut self.context, (&raw const prepare).cast());
-            check("the preparation of a frame in between", code)?;
-            let code = (self.library.dispatch)(&mut self.context, (&raw const generate).cast());
-            check("a frame in between", code)
+            check("the preparation of a frame in between", code)
         }
+    }
+
+    /// Records what makes the frame between the last finished one and this one, from which [`Self::prepare`] was the last. Returns
+    /// whether there was a last one: otherwise there is nothing in between.
+    ///
+    /// # Safety
+    /// As for [`Self::prepare`], also for its picture without the UI.
+    pub unsafe fn generate(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        finished: Resource,
+        between: Resource,
+    ) -> Result<bool> {
+        if !self.is_prepared {
+            return Err("nothing is prepared for a frame in between".into());
+        }
+        let generate = ffx::DispatchFrameGeneration {
+            header: Header::new(ffx::DISPATCH_FRAME_GENERATION),
+            command_buffer,
+            color: finished,
+            outputs: [between, Resource::NONE, Resource::NONE, Resource::NONE],
+            count: 1,
+            reset: !self.has_last,
+            transfer: 0,
+            luminance: [0.0, 1.0],
+            area: self.area(),
+            frame: self.frame,
+        };
+        // SAFETY: the caller guarantees it.
+        let code =
+            unsafe { (self.library.dispatch)(&mut self.context, (&raw const generate).cast()) };
+        check("a frame in between", code)?;
+        self.is_prepared = false;
+        Ok(std::mem::replace(&mut self.has_last, true))
     }
 }
 

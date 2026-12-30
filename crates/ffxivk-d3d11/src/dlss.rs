@@ -5,6 +5,7 @@
 //! part of its program. We put ours in their place.
 
 use crate::{
+    between::Between,
     live::live,
     log,
     objects::Pointers,
@@ -85,6 +86,10 @@ pub unsafe fn offer(program: &Searched) -> Result<()> {
     let upscaler = i8::try_from(upscaler)?.cast_unsigned();
     let amplitude = program.find(&targets::AMPLITUDE)? + targets::AMPLITUDE_DOUBLED;
     log::write(format_args!("DLSS is FSR {}", fsr.version.name));
+    match Between::load() {
+        Ok(between) => live().state().between = Some(between),
+        Err(error) => log::write(format_args!("no frames in between: {error}")),
+    }
     if FSR.set(fsr).is_err() {
         return Err("it is there already".into());
     }

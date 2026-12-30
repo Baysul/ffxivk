@@ -1,6 +1,7 @@
 //! FSR in the running game.
 
 use crate::{
+    between::Kind,
     live::{State, live},
     log,
     tones::{Picture, Tones, Wanted},
@@ -13,13 +14,27 @@ use ffxivk_upscale::{
     fsr::{Library, Options, Upscaler, Version},
 };
 use std::{
-    ffi::OsStr,
+    ffi::{CStr, OsStr, c_char},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
     time::Instant,
 };
+
+/// Radians. The game does not say it, so this is its default.
+pub const FOV_VERTICAL: f32 = 0.78;
+
+/// The nearest and the farthest distance. There is no farthest. When depth is the other way around, the planes swap.
+pub const fn planes(is_inverted: bool) -> (f32, f32) {
+    /// The game's near plane.
+    const NEAR: f32 = 0.1;
+    if is_inverted {
+        (f32::MAX, NEAR)
+    } else {
+        (NEAR, f32::MAX)
+    }
+}
 
 /// AMD's library, which the user has to put next to the game's program.
 const LIBRARY: &str = "amd_fidelityfx_upscaler_vk.dll";
@@ -29,12 +44,101 @@ pub struct Fsr {
     pub version: Version,
 }
 
-fn device() -> ffx::DeviceContext {
+pub fn device() -> ffx::DeviceContext {
     let gpu = live().device.gpu;
     ffx::DeviceContext {
         device: gpu.device().handle(),
         physical_device: gpu.physical(),
-        get_device_proc_addr: gpu.instance().fp_v1_0().get_device_proc_addr,
+        get_device_proc_addr: function_for_library,
+    }
+}
+
+/// Finds a function of the driver for AMD's library. Two of them are ours.
+///
+/// The library throws away its views of a texture after three more of its dispatches. For the upscaler that are three frames,
+/// but frames in between take two dispatches each, and then the GPU can still be at it. So views go away later than it says.
+///
+/// It also wants room for four million descriptors of each kind, several times over, which is up to 0.8 GB of the GPU's memory
+/// each time. See [`make_small_pool`].
+///
+/// # Safety
+/// The device is ours, and the name ends with a zero.
+unsafe extern "system" fn function_for_library(
+    device: vk::Device,
+    name: *const c_char,
+) -> vk::PFN_vkVoidFunction {
+    type Any = unsafe extern "system" fn();
+    // SAFETY: the caller guarantees the name.
+    match unsafe { CStr::from_ptr(name) } {
+        name if name == c"vkDestroyImageView" => {
+            // SAFETY: every function of Vulkan is asked for like this, and called with its own type.
+            Some(unsafe {
+                std::mem::transmute::<vk::PFN_vkDestroyImageView, Any>(destroy_view_later)
+            })
+        }
+        name if name == c"vkCreateDescriptorPool" => {
+            // SAFETY: as above.
+            Some(unsafe {
+                std::mem::transmute::<vk::PFN_vkCreateDescriptorPool, Any>(make_small_pool)
+            })
+        }
+        _ => {
+            let find = live().device.gpu.instance().fp_v1_0().get_device_proc_addr;
+            // SAFETY: the caller guarantees the rest, too.
+            unsafe { find(device, name) }
+        }
+    }
+}
+
+/// Makes a pool with room for fewer descriptors than the library asks for. It takes all of its sets when it makes its pipelines,
+/// 40 for each. So if this were too few, it could not start, and nothing would go wrong later.
+///
+/// # Safety
+/// As for `vkCreateDescriptorPool`.
+unsafe extern "system" fn make_small_pool(
+    device: vk::Device,
+    info: *const vk::DescriptorPoolCreateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    pool: *mut vk::DescriptorPool,
+) -> vk::Result {
+    /// Of each kind. That is enough for 80 pipelines with 20 of a kind.
+    const MOST: u32 = 1 << 16;
+    let make = live().device.gpu.device().fp_v1_0().create_descriptor_pool;
+    // SAFETY: the caller guarantees the pointers, and this only gives the driver smaller numbers.
+    unsafe {
+        let mut info = *info;
+        let mut sizes = Vec::new();
+        if info.pool_size_count > 0 {
+            let wanted =
+                std::slice::from_raw_parts(info.p_pool_sizes, info.pool_size_count as usize);
+            sizes.extend_from_slice(wanted);
+        }
+        for size in &mut sizes {
+            size.descriptor_count = size.descriptor_count.min(MOST);
+        }
+        info.p_pool_sizes = sizes.as_ptr();
+        make(device, &raw const info, allocator, pool)
+    }
+}
+
+struct View(vk::ImageView);
+
+impl Drop for View {
+    fn drop(&mut self) {
+        // SAFETY: the library does not use it any more, and the GPU is done with it.
+        unsafe { live().device.gpu.device().destroy_image_view(self.0, None) };
+    }
+}
+
+/// # Safety
+/// As for `vkDestroyImageView`, but the GPU can still be using the view.
+unsafe extern "system" fn destroy_view_later(
+    _: vk::Device,
+    view: vk::ImageView,
+    _: *const vk::AllocationCallbacks<'_>,
+) {
+    if view != vk::ImageView::null() {
+        live().device.discard_later(View(view));
     }
 }
 
@@ -124,6 +228,7 @@ impl Fsr {
                 is_linear,
                 is_inverted: has(INVERTED_DEPTH),
                 has_whole_motion: !has(LOW_RESOLUTION_MOTION),
+                has_jittered_motion: has(JITTERED_MOTION),
                 last: None,
             })
         };
@@ -192,6 +297,8 @@ struct History {
     is_inverted: bool,
     /// Whether motion vectors have the size of the output, and not of what is drawn.
     has_whole_motion: bool,
+    /// Whether they have the jitter in them.
+    has_jittered_motion: bool,
     /// When the last frame was. `None` if there is no history that fits to the next one.
     last: Option<Instant>,
 }
@@ -221,7 +328,7 @@ pub struct Frame {
 }
 
 /// `least` is the part of it that has to be there.
-fn resource(texture: &Texture, usage: u32, least: Dimensions) -> Result<Resource> {
+pub fn resource(texture: &Texture, usage: u32, least: Dimensions) -> Result<Resource> {
     let format = texture.format();
     let Shape::Texture { size, .. } = texture.shape else {
         return Err("not a texture".into());
@@ -261,6 +368,21 @@ impl Upscaling {
     }
 
     pub fn run(&mut self, frame: &Frame) -> Result<()> {
+        let mut state = live().state();
+        self.upscale(&mut state, frame)?;
+        state.prepare_between(
+            frame,
+            Kind {
+                output: self.output,
+                is_inverted: self.late.is_inverted,
+                has_whole_motion: self.late.has_whole_motion,
+                has_jittered_motion: self.late.has_jittered_motion,
+            },
+        );
+        Ok(())
+    }
+
+    fn upscale(&mut self, state: &mut State, frame: &Frame) -> Result<()> {
         let size = frame.size;
         let fits = (0..2).all(|axis| (1..=self.output[axis]).contains(&size[axis]));
         if !fits {
@@ -273,18 +395,17 @@ impl Upscaling {
             )
             .into());
         }
-        let mut state = live().state();
         let tones = std::mem::take(&mut state.tones);
         if std::mem::take(&mut state.failed_tones) {
             self.forget();
             if !tones.is_empty() {
-                _ = tones.draw(&mut state);
+                _ = tones.draw(state);
             }
             return Err("tone mapping is left out".into());
         }
         if let Some(early) = self.early.take() {
             let mut has_original = true;
-            match self.run_early(early, &mut state, &tones, frame, &mut has_original) {
+            match self.run_early(early, state, &tones, frame, &mut has_original) {
                 Ok(()) => return Ok(()),
                 Err(error) if !has_original => return Err(error),
                 Err(error) => log::once(format_args!(
@@ -292,12 +413,11 @@ impl Upscaling {
                 )),
             }
             live().check()?;
-        } else if !tones.draw(&mut state) {
+        } else if !tones.draw(state) {
             self.forget();
             return Err("tone mapping is left out".into());
         }
-        self.late
-            .run(&mut state, frame, &frame.color, &frame.output)
+        self.late.run(state, frame, &frame.color, &frame.output)
     }
 
     /// Draws tone mapping as the game wants it in any case, so that the picture from after it can still be upscaled if this
@@ -387,7 +507,7 @@ impl Early {
     }
 }
 
-const fn dimensions([width, height]: [u32; 2]) -> Dimensions {
+pub const fn dimensions([width, height]: [u32; 2]) -> Dimensions {
     Dimensions { width, height }
 }
 
@@ -411,8 +531,7 @@ impl History {
         /// In milliseconds. The library wants no less, and longer ones are breaks.
         const SHORTEST: f32 = 1.0;
         const LONGEST: f32 = 1000.0;
-        /// The game's near plane.
-        const NEAR: f32 = 0.1;
+        let (camera_near, camera_far) = planes(self.is_inverted);
         // If this frame fails, the next one has no history.
         let since = self.last.take();
         let now = Instant::now();
@@ -443,10 +562,9 @@ impl History {
             frame_time_delta: (elapsed * 1000.0).clamp(SHORTEST, LONGEST),
             pre_exposure: 1.0,
             reset: frame.is_new_scene || since.is_none(),
-            // Without an end. When depth is the other way around, the planes swap.
-            camera_near: if self.is_inverted { f32::MAX } else { NEAR },
-            camera_far: if self.is_inverted { NEAR } else { f32::MAX },
-            camera_fov_vertical: 0.78,
+            camera_near,
+            camera_far,
+            camera_fov_vertical: FOV_VERTICAL,
             view_space_to_meters: 1.0,
             flags: if self.is_linear {
                 0

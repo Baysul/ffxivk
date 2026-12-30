@@ -4,7 +4,10 @@ use crate::{live::live, log};
 use ash::{TaggedStructure as _, ext, khr, vk};
 use std::{
     collections::VecDeque,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -22,6 +25,19 @@ const STAGE: vk::PresentStageFlagsEXT = vk::PresentStageFlagsEXT::IMAGE_FIRST_PI
 pub fn seen() -> MutexGuard<'static, Seen> {
     static SEEN: Mutex<Seen> = Mutex::new(Seen::new());
     SEEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The least time between two refreshes of the screen with the game's window, in nanoseconds. 0 if nobody knows.
+static SHORTEST: AtomicU64 = AtomicU64::new(0);
+
+/// The least time between two refreshes of the screen with the game's window, or nothing if nobody knows.
+pub fn shortest() -> Duration {
+    Duration::from_nanos(SHORTEST.load(Ordering::Relaxed))
+}
+
+/// The window gets another swap chain, and can be on another screen.
+pub fn forget() {
+    SHORTEST.store(0, Ordering::Relaxed);
 }
 
 /// Knows whether windows can say when a frame was shown.
@@ -193,6 +209,7 @@ impl Watch {
         };
         if asked.is_ok() {
             seen.refresh = Some((refresh.refresh_duration, refresh.refresh_interval));
+            SHORTEST.store(refresh.refresh_duration, Ordering::Relaxed);
         }
     }
 

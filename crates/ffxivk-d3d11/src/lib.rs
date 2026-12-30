@@ -6,12 +6,14 @@
 
 #![cfg(windows)]
 
+mod between;
 mod context;
 mod control;
 mod deferred;
 mod device;
 mod display;
 mod dlss;
+mod ending;
 mod engine;
 mod immediate;
 mod interfaces;
@@ -23,6 +25,7 @@ mod objects;
 mod pacing;
 mod pictures;
 mod present;
+mod reshade;
 mod screen;
 mod submit;
 mod system;
@@ -146,6 +149,7 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
         }
     }
     pacing::turn(pacing::is_wanted());
+    reshade::load();
     if let Err(error) = control::start() {
         log::write(format_args!("nothing can be changed from outside: {error}"));
     }

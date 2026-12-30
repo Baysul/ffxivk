@@ -1,19 +1,22 @@
 //! The renderer in the running game: what the engine's queue and the calls on the device context become.
 
 use crate::{
+    between::Between,
+    ending,
     engine::ENGINE,
     immediate::Immediate,
     listener, log,
-    objects::{Pointers, QueryObject},
+    objects::{Pointers, QueryObject, address},
     pacing::Beginnings,
+    reshade::{self, Scene},
     submit::Submitter,
     times::Part,
-    tones::Tones,
+    tones::{self, Tones},
 };
 use ash::vk;
 use ffxivk_backend::{
     Device, Result,
-    builder::{Builder, Building},
+    builder::{Builder, Building, Objects as _},
     device::{FRAMES, Linking, Options},
     own::{self, BlendState},
     resource::Texture,
@@ -143,6 +146,7 @@ pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
     let options = Options {
         linking: Linking::FastFirst,
         most_memory: most_memory(),
+        has_srgb_targets: reshade::is_wanted(),
         ..Options::default()
     };
     let device = Device::new(gpu, compiler, options)?;
@@ -160,6 +164,10 @@ pub fn start(choice: Choice, shader_buffer: ShaderBuffer) -> Result<()> {
         failed_tones: false,
         has_ended_query: false,
         beginnings: Beginnings::new(),
+        between: None,
+        scene: Scene::default(),
+        window: None,
+        has_seen_ui: false,
     };
     let live = Live {
         device,
@@ -233,9 +241,36 @@ pub struct State {
     /// Whether a query ended that is not submitted yet.
     has_ended_query: bool,
     pub beginnings: Beginnings,
+    /// `None` if nobody wants frames in between, or if they do not work.
+    pub between: Option<Between>,
+    /// What ReShade's effects want to know.
+    pub scene: Scene,
+    /// The back buffer of the game's window, if anybody wants to know.
+    pub window: Option<BackBuffer>,
+    /// The UI was there before. If its shaders are unknown, nobody can tell whether it is hidden.
+    has_seen_ui: bool,
 }
 
+/// Where the game's finished frames are.
+pub struct BackBuffer {
+    pub object: ID3D11Texture2D,
+    pub size: [u32; 2],
+}
+
+// SAFETY: D3D11's objects can be used from every thread, and ours are.
+unsafe impl Send for BackBuffer {}
+
 impl State {
+    /// 0 if there is no window yet.
+    fn window_size(&self) -> [u32; 2] {
+        self.window.as_ref().map_or([0; 2], |window| window.size)
+    }
+
+    /// Whether anybody has to know how the game ends its frames.
+    pub fn is_looking(&self) -> bool {
+        self.between.is_some() || reshade::is_there()
+    }
+
     /// Goes on with the frame. What fails is left out. Returns whether nothing did.
     pub fn on(
         &mut self,
@@ -339,9 +374,9 @@ impl State {
     /// # Safety
     /// `record` records valid commands. They leave the textures in the layout that they are in, and use nothing else of
     /// ours.
-    pub unsafe fn insert(
+    pub unsafe fn insert<const N: usize>(
         &mut self,
-        textures: [&Arc<Texture>; 4],
+        textures: [&Arc<Texture>; N],
         record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
     ) -> Result<()> {
         let mut building = self.building("somebody else")?;
@@ -593,6 +628,11 @@ struct Queued {
     counter: *mut u32,
     /// Whether somebody wants to know about targets.
     has_listener: bool,
+    /// Somebody wants to know when the UI begins, and it did not yet.
+    awaits_ui: bool,
+    /// Whether the game draws to the back buffer now, and whether it did before. Only known until the UI begins.
+    is_in_window: bool,
+    was_in_window: bool,
 }
 
 impl Queued {
@@ -605,6 +645,57 @@ impl Queued {
             .get_or_insert_with(|| live().state())
             .on(what, work);
         Ok(())
+    }
+
+    /// Looks for the first draw of the UI.
+    fn look_for_ui(&mut self, bound: &Bound) {
+        if !ending::is_ui(bound) {
+            return;
+        }
+        let state = self.state.get_or_insert_with(|| live().state());
+        if !ending::is_over_scene(bound, state.window_size()) {
+            return;
+        }
+        state.has_seen_ui = true;
+        // SAFETY: the engine keeps the targets of its queue alive until the queue is done.
+        if let Some(scene) = unsafe { reshade::texture_of(bound.targets[0]) } {
+            self.finish_scene(&scene);
+        }
+    }
+
+    /// The game did all of this frame, and drew no UI. Then all of it is the scene.
+    fn finish_without_ui(&mut self) {
+        let state = self.state.get_or_insert_with(|| live().state());
+        let window = state.window.as_ref().filter(|_| state.has_seen_ui);
+        if let Some(scene) = window.map(|window| window.object.clone()) {
+            self.finish_scene(&scene);
+        }
+    }
+
+    /// The scene is in this texture, and the UI comes next.
+    fn finish_scene(&mut self, scene: &ID3D11Texture2D) {
+        self.awaits_ui = false;
+        let mut state = self.state.take().unwrap_or_else(|| live().state());
+        if reshade::is_there() {
+            if state.builder.is_counting() {
+                log::once("a query counts pixels, so a frame is without ReShade");
+            } else {
+                let facts = std::mem::take(&mut state.scene);
+                state.builder.forget();
+                let immediate = state.immediate.clone();
+                drop(state);
+                // SAFETY: the state is not locked.
+                unsafe { reshade::render(scene, &facts) };
+                state = live().state();
+                // The engine must not notice anything, and the memory of its constants can be another one now.
+                state.immediate = immediate;
+                state.builder.forget();
+            }
+        }
+        if let Some(scene) = POINTERS.texture(address(Some(scene))) {
+            state.keep_scene(scene);
+        }
+        self.state = Some(state);
     }
 
     /// Lets the engine run a command itself.
@@ -640,7 +731,23 @@ impl Renderer for Queued {
     type Error = Box<dyn std::error::Error>;
 
     fn targets(&mut self, bound: &Bound) -> Result<()> {
-        if !self.has_listener || live().problem().is_some() {
+        if live().problem().is_some() {
+            return Ok(());
+        }
+        if self.awaits_ui {
+            let state = self.state.get_or_insert_with(|| live().state());
+            let window = state.window.as_ref();
+            let window = window.and_then(|window| POINTERS.texture(address(Some(&window.object))));
+            let target = POINTERS.target(bound.targets[0]);
+            self.is_in_window = window
+                .zip(target)
+                .is_some_and(|(window, target)| Arc::ptr_eq(window, target.texture()));
+            if reshade::is_there() {
+                let size = state.window_size();
+                state.scene.follow(bound, size);
+            }
+        }
+        if !self.has_listener {
             return Ok(());
         }
         let before = self.state.take().map(|state| state.builder.progress());
@@ -656,15 +763,31 @@ impl Renderer for Queued {
     }
 
     fn draw(&mut self, bound: &Bound, draw: Draw) -> Result<()> {
+        if self.awaits_ui {
+            self.look_for_ui(bound);
+        }
         let state = self.state.get_or_insert_with(|| live().state());
         if state.tones.keep(bound, draw) {
             return Ok(());
         }
-        self.on("a draw", |building| building.draw(bound, draw))
+        let is_drawn = state.on("a draw", |building| building.draw(bound, draw));
+        self.was_in_window |= is_drawn && self.is_in_window;
+        if tones::is_square(bound, draw) {
+            if is_drawn {
+                state.follow_between(bound, draw);
+            }
+        } else if is_drawn && self.awaits_ui && reshade::is_there() {
+            let size = state.window_size();
+            state.scene.draw(bound, size);
+        }
+        Ok(())
     }
 
     fn dispatch(&mut self, bound: &Bound, groups: Groups) -> Result<()> {
         let state = self.state.get_or_insert_with(|| live().state());
+        if self.awaits_ui && reshade::is_there() {
+            state.scene.dispatch(bound);
+        }
         if !state.tones.is_empty() && state.tones.is_disjoint_dispatch(bound, groups) {
             state.on_disjoint("a dispatch", |building| building.dispatch(bound, groups));
             return Ok(());
@@ -755,11 +878,18 @@ pub unsafe extern "system" fn execute_commands(
     }
     state.has_queue = true;
     state.beginnings.queue(start);
+    state.leave_out_between();
+    // From a frame that nobody showed.
+    state.scene = Scene::default();
+    let awaits_ui = state.is_looking();
     let mut queued = Queued {
         state: Some(state),
         context,
         counter,
         has_listener: listener::is_there(),
+        awaits_ui,
+        is_in_window: false,
+        was_in_window: false,
     };
     let ran = follower.run(
         &MEMORY,
@@ -768,11 +898,17 @@ pub unsafe extern "system" fn execute_commands(
         frame as usize,
         &mut queued,
     );
-    if let Err(error) = ran {
+    if let Err(error) = &ran {
         log::once(format_args!("the rest of the queue is left out: {error}"));
     }
+    let is_whole = ran.is_ok();
     let state = queued.state.get_or_insert_with(|| live.state());
     state.finish_tones("the end of the queue");
+    // Without a new picture, the last one is still there, with its UI.
+    if queued.awaits_ui && queued.was_in_window && is_whole {
+        queued.finish_without_ui();
+    }
+    let state = queued.state.get_or_insert_with(|| live.state());
     state.builder.forget();
     state.submitter.times.add(Part::Build, start);
 }

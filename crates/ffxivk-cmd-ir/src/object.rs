@@ -212,6 +212,11 @@ pub struct SwapChain {
     pub back_buffer: Address,
 }
 
+impl SwapChain {
+    /// `*IDXGISwapChain`. Nothing that draws needs it.
+    pub const DXGI: usize = 0x68;
+}
+
 layout!(SwapChain, size 0x60, { width @ 0x38, height @ 0x3C, back_buffer @ 0x58 });
 
 #[repr(C)]

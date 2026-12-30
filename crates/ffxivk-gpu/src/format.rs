@@ -48,6 +48,15 @@ pub const fn image(dxgi: u32, is_depth: bool) -> Option<Format> {
     })
 }
 
+/// The formats of a picture of 8 bits for each color, with and without sRGB. Empty for others.
+pub const fn with_srgb(dxgi: u32) -> &'static [Format] {
+    match dxgi {
+        28 => &[Format::R8G8B8A8_UNORM, Format::R8G8B8A8_SRGB],
+        87 => &[Format::B8G8R8A8_UNORM, Format::B8G8R8A8_SRGB],
+        _ => &[],
+    }
+}
+
 /// The formats in which views can show an image with a typeless DXGI format that is not for depth. Empty for others.
 pub const fn family(dxgi: u32) -> &'static [Format] {
     match dxgi {

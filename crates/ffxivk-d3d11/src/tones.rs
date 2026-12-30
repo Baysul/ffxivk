@@ -25,7 +25,7 @@ use std::sync::{
 };
 use windows::Win32::Graphics::{
     Direct3D11::*,
-    Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC},
+    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC},
 };
 
 /// One of the game's shaders.
@@ -138,15 +138,8 @@ impl Kept {
     /// `None` if this is not one of the draws that can wait.
     fn new(bound: &Bound, draw: Draw, draws: &[Self]) -> Option<Self> {
         let last = draws.last();
-        /// The engine covers a viewport with one square.
-        const VERTICES: u32 = 4;
-        /// `D3D_PRIMITIVE_TOPOLOGY`
-        const STRIP: u32 = 5;
         // First what is quick to find out, because this looks at every draw.
-        if (bound.target_count, bound.topology) != (1, STRIP)
-            || draw.indexed
-            || (draw.count, draw.instances, draw.first, draw.base_vertex) != (VERTICES, 1, 0, 0)
-        {
+        if !is_square(bound, draw) {
             return None;
         }
         let shader = |stage: Stage| bound.stages[stage as usize].shader;
@@ -158,20 +151,7 @@ impl Kept {
             None => Some(&TONE_MAPPING).filter(|known| is(Stage::Pixel, known)),
             Some(_) => FILTERS.iter().find(|known| is(Stage::Pixel, known)),
         }?;
-        let has_others = [Stage::Geometry, Stage::Hull, Stage::Domain]
-            .iter()
-            .any(|stage| shader(*stage).0 != 0);
-        if !is(Stage::Vertex, &COVER) || has_others || !is_plain(bound) {
-            return None;
-        }
-        let Data::Buffer(vertices) = bound.streams[0].data else {
-            return None;
-        };
-        if (bound.streams[0].stride, bound.streams[0].offset) != (16, 0) {
-            return None;
-        }
-        let winding = POINTERS.buffer(vertices)?.unit_quad();
-        if winding == 0 || !is_drawn(bound, winding) || !has_quad_layout(bound) {
+        if !is(Stage::Vertex, &COVER) || !is_plain(bound) || !has_corners(bound) {
             return None;
         }
         let pixel_views = &bound.stages[Stage::Pixel as usize].views;
@@ -197,13 +177,8 @@ impl Kept {
         if last.is_some_and(|last| !Arc::ptr_eq(&last.to, from)) {
             return None;
         }
-        let to_size = to.flat_size()?;
-        if !bound.depth.is_null() {
-            let depth = POINTERS.target(bound.depth)?;
-            let extent = depth.extent();
-            if extent[0] < to_size[0] || extent[1] < to_size[1] {
-                return None;
-            }
+        if !has_room(bound, to.flat_size()?) {
+            return None;
         }
         // `tones.draw` runs before `draw_again`, so neither draw's `to` may alias any `extra` (LUT) texture in either direction.
         if extra.iter().any(|extra| Arc::ptr_eq(extra, to))
@@ -239,19 +214,7 @@ impl Kept {
                 }
             }
         }
-        let cover: Cover = match bound.stages[Stage::Vertex as usize].constants[0] {
-            Constants {
-                data: Data::Memory(from),
-                size,
-                ..
-            } if size as usize >= size_of::<Cover>() => MEMORY.value(from)?,
-            _ => return None,
-        };
-        // `VSSampling1` outputs `cb0[2].x` as clip depth; clipped quads would leave the target untouched.
-        if description::rasterizer(bound.rasterizer)[6] != 0 && !(0.0..=1.0).contains(&cover[2][0])
-        {
-            return None;
-        }
+        let cover = cover(&bound)?;
         Some(Self {
             from: from.clone(),
             to: to.clone(),
@@ -264,35 +227,113 @@ impl Kept {
     }
 
     /// Whether it covers the first pixels of its target, of this size, with the same ones of its texture.
-    ///
-    /// The engine has all viewports start half a pixel later, and moves what it draws back by that.
     fn covers(&self, size: [u32; 2]) -> bool {
-        /// Of a pixel.
-        const CLOSE: f32 = 0.01;
-        let [position, texture, _] = self.cover;
-        let [left, top, width, height, ..] = self.bound.viewports[0];
-        let (start, length) = ([left, top], [width, height]);
-        // What is outside of the viewport is not drawn. It ends at whole pixels.
-        let is_whole = (0..2).all(|axis| {
-            (0.0..1.0).contains(&start[axis]) && start[axis] + length[axis] >= size[axis] as f32
-        });
-        let first = [0, 1].map(|axis| start[axis] + position[axis + 2] * length[axis]);
-        let covered = [0, 1].map(|axis| position[axis] * length[axis] - size[axis] as f32);
-        let (Some(whole), Some(target)) = (self.from.flat_size(), self.to.flat_size()) else {
-            return false;
-        };
-        let has_all = (0..2).all(|axis| whole[axis] >= size[axis] && target[axis] >= size[axis]);
-        let scale = [0, 1].map(|axis| texture[axis] * whole[axis] as f32 - size[axis] as f32);
-        let offset = [0, 1].map(|axis| texture[axis + 2] * whole[axis] as f32);
-        is_whole
-            && has_all
-            && first
-                .iter()
-                .chain(&covered)
-                .chain(&scale)
-                .chain(&offset)
-                .all(|difference| difference.abs() < CLOSE)
+        covers_with(&self.bound, &self.cover, [&self.from, &self.to], size)
     }
+}
+
+/// What [`COVER`] gets. `None` if that does not draw anything.
+fn cover(bound: &Bound) -> Option<Cover> {
+    let cover: Cover = match bound.stages[Stage::Vertex as usize].constants[0] {
+        Constants {
+            data: Data::Memory(from),
+            size,
+            ..
+        } if size as usize >= size_of::<Cover>() => MEMORY.value(from)?,
+        _ => return None,
+    };
+    // `VSSampling1` outputs `cb0[2].x` as clip depth; clipped quads would leave the target untouched.
+    let is_clipped =
+        description::rasterizer(bound.rasterizer)[6] != 0 && !(0.0..=1.0).contains(&cover[2][0]);
+    (!is_clipped).then_some(cover)
+}
+
+/// As [`covers`], with these constants.
+///
+/// The engine has all viewports start half a pixel later, and moves what it draws back by that.
+fn covers_with(bound: &Bound, cover: &Cover, [from, to]: [&Texture; 2], size: [u32; 2]) -> bool {
+    /// Of a pixel.
+    const CLOSE: f32 = 0.01;
+    let [position, texture, _] = cover;
+    let [left, top, width, height, ..] = bound.viewports[0];
+    let (start, length) = ([left, top], [width, height]);
+    // What is outside of the viewport is not drawn. It ends at whole pixels.
+    let is_whole = (0..2).all(|axis| {
+        (0.0..1.0).contains(&start[axis]) && start[axis] + length[axis] >= size[axis] as f32
+    });
+    let first = [0, 1].map(|axis| start[axis] + position[axis + 2] * length[axis]);
+    let covered = [0, 1].map(|axis| position[axis] * length[axis] - size[axis] as f32);
+    let (Some(whole), Some(target)) = (from.flat_size(), to.flat_size()) else {
+        return false;
+    };
+    let has_all = (0..2).all(|axis| whole[axis] >= size[axis] && target[axis] >= size[axis]);
+    let scale = [0, 1].map(|axis| texture[axis] * whole[axis] as f32 - size[axis] as f32);
+    let offset = [0, 1].map(|axis| texture[axis + 2] * whole[axis] as f32);
+    is_whole
+        && has_all
+        && first
+            .iter()
+            .chain(&covered)
+            .chain(&scale)
+            .chain(&offset)
+            .all(|difference| difference.abs() < CLOSE)
+}
+
+/// Whether this can be the one square that the engine covers a viewport with. Quick to find out.
+pub fn is_square(bound: &Bound, draw: Draw) -> bool {
+    const VERTICES: u32 = 4;
+    /// `D3D_PRIMITIVE_TOPOLOGY`
+    const STRIP: u32 = 5;
+    (bound.target_count, bound.topology) == (1, STRIP)
+        && !draw.indexed
+        && (draw.count, draw.instances, draw.first, draw.base_vertex) == (VERTICES, 1, 0, 0)
+}
+
+/// Whether such a draw is with this pixel shader, and replaces all of its viewport.
+pub fn is_full(bound: &Bound, pixel: [u8; 4]) -> bool {
+    let is = |stage: Stage, checksum| {
+        let shader = POINTERS.shader(bound.stages[stage as usize].shader);
+        shader.is_some_and(|shader| shader.is(checksum))
+    };
+    is(Stage::Pixel, pixel)
+        && is(Stage::Vertex, COVER.checksum)
+        && is_plain(bound)
+        && has_corners(bound)
+}
+
+/// Whether such a draw covers the first pixels of what it draws to, of this size, with the same ones of what it reads.
+pub fn covers(bound: &Bound, [from, to]: [&Texture; 2], size: [u32; 2]) -> bool {
+    has_room(bound, size)
+        && cover(bound).is_some_and(|cover| covers_with(bound, &cover, [from, to], size))
+}
+
+/// Whether the corners of a draw with [`COVER`] are those of the whole square, and nothing changes that on the way to the
+/// pixels.
+fn has_corners(bound: &Bound) -> bool {
+    const CORNER: u32 = size_of::<[f32; 4]>() as u32;
+    let has_others = [Stage::Geometry, Stage::Hull, Stage::Domain]
+        .iter()
+        .any(|stage| !bound.stages[*stage as usize].shader.is_null());
+    let corners = bound.streams[0];
+    let Data::Buffer(vertices) = corners.data else {
+        return false;
+    };
+    let winding = POINTERS.buffer(vertices);
+    let winding = winding.map_or(0, |vertices| vertices.unit_quad());
+    !has_others
+        && (corners.stride, corners.offset) == (CORNER, 0)
+        && winding != 0
+        && is_drawn(bound, winding)
+        && has_quad_layout(bound)
+}
+
+/// Whether what is bound for depth is large enough. Otherwise, it cuts off a part of the draw.
+fn has_room(bound: &Bound, size: [u32; 2]) -> bool {
+    bound.depth.is_null()
+        || POINTERS.target(bound.depth).is_some_and(|depth| {
+            let extent = depth.extent();
+            (0..2).all(|axis| extent[axis] >= size[axis])
+        })
 }
 
 /// Whether a draw replaces what it draws to, everywhere in its viewport.
@@ -623,7 +664,12 @@ pub struct Picture {
 unsafe impl Send for Picture {}
 
 impl Picture {
+    /// For light.
     pub fn new(size: [u32; 2]) -> Result<Self> {
+        Self::of(size, DXGI_FORMAT_R16G16B16A16_FLOAT)
+    }
+
+    pub fn of(size: [u32; 2], format: DXGI_FORMAT) -> Result<Self> {
         let device = device::device().ok_or("there is no device")?;
         let [width, height] = size;
         let uses =
@@ -633,7 +679,7 @@ impl Picture {
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -642,7 +688,7 @@ impl Picture {
             BindFlags: uses.0 as u32,
             ..Default::default()
         };
-        let missing = "a texture for light is missing";
+        let missing = "a texture of ours is missing";
         let (mut texture, mut shown, mut written, mut target) = Default::default();
         // SAFETY: the description is valid, and the views are for a texture that allows them.
         unsafe {
@@ -672,12 +718,22 @@ impl Picture {
 
     pub fn texture(&self) -> Result<Arc<Texture>> {
         let texture = POINTERS.texture(self.address());
-        Ok(texture.ok_or("a texture for light is lost")?.clone())
+        Ok(texture.ok_or("a texture of ours is lost")?.clone())
     }
 
     /// Of the texture.
     pub fn address(&self) -> Address {
         address(Some(&self.texture))
+    }
+
+    /// Of the view for shaders to read.
+    pub fn shown(&self) -> Address {
+        address(Some(&self.shown))
+    }
+
+    /// Of the view to draw to.
+    pub fn target(&self) -> Address {
+        address(Some(&self.target))
     }
 
     /// Of the view for shaders to write to.

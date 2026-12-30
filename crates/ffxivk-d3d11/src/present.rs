@@ -4,21 +4,23 @@
 //! full screen, and asks the device for something that shows images; see [`crate::interfaces`].
 
 use crate::{
-    device,
-    display::{Display, Frame, Image, SEMAPHORES, Shown},
+    between, device,
+    display::{AHEAD, BRIEF, Display, Frame, Image, PATIENCE, Place, SEMAPHORES, Shown},
     interfaces::{IDXGIVkSurfaceFactory, IDXGIVkSwapChain, IDXGIVkSwapChain_Impl},
-    live::live,
+    live::{BackBuffer, State, live},
     log,
     objects::{Body, address, body},
     pacing::Pacer,
     pictures::Pictures,
-    screen::Clock,
+    reshade,
+    screen::{self, Clock},
     times::Part,
 };
 use ash::{khr, vk};
 use ffxivk_backend::Result;
 use ffxivk_gpu::gpu::{LAYOUT, QUEUE_FAMILY};
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     sync::{
         Mutex, MutexGuard, PoisonError,
@@ -61,6 +63,8 @@ struct Window {
     is_stuck: bool,
     pictures: Pictures,
     is_main: bool,
+    /// When the game began with the last frame.
+    last: Option<Instant>,
 }
 
 // SAFETY: DXVK's factory only holds the window's handle and counts its references atomically. The lock lets one thread at a
@@ -80,6 +84,10 @@ struct Chain {
     drawn: Vec<vk::Semaphore>,
     /// Signalled when an image can be drawn to.
     acquired: Vec<vk::Semaphore>,
+    /// How many images a frame can need: one, or another one for the frame in between.
+    per_frame: usize,
+    /// Images that nobody drew to yet.
+    ready: VecDeque<Image>,
 }
 
 /// A window without any area still has a back buffer.
@@ -158,6 +166,7 @@ impl Presenter {
             is_stuck: false,
             pictures: Pictures::new(),
             is_main: !HAS_MAIN.swap(true, Ordering::Relaxed),
+            last: None,
         };
         Ok(Self {
             adapter,
@@ -198,6 +207,25 @@ const fn is_srgb_format(format: vk::Format) -> bool {
     )
 }
 
+impl Chain {
+    /// Waits until as many images as this are ready, or until the window keeps the others for too long.
+    fn wait(&mut self, count: usize) -> std::result::Result<(), vk::Result> {
+        while self.ready.len() < count {
+            let patience = if self.ready.is_empty() {
+                PATIENCE
+            } else {
+                BRIEF
+            };
+            let Some(display) = &self.display else { break };
+            let Some(image) = display.image(patience)? else {
+                break;
+            };
+            self.ready.push_back(image);
+        }
+        Ok(())
+    }
+}
+
 impl Window {
     /// Waits until the last frame was given to the window and the GPU is done, and frees the images.
     fn drop_chain(&mut self) {
@@ -205,7 +233,9 @@ impl Window {
             return;
         };
         let display = chain.display.take();
-        let unused = display.into_iter().flat_map(Display::end).map(|semaphore| {
+        let ready = chain.ready.drain(..).map(|image| image.acquired);
+        let unused = ready.chain(display.into_iter().flat_map(Display::end));
+        let unused = unused.map(|semaphore| {
             vk::SemaphoreSubmitInfo::default()
                 .semaphore(semaphore)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -395,10 +425,25 @@ impl Window {
             };
             // The screen decides already if frames wait for it.
             let is_paced = self.is_main && mode != vk::PresentModeKHR::FIFO;
+            let mut state = live().state();
+            let per_frame = match &mut state.between {
+                Some(between) if self.is_main => {
+                    if !is_paced {
+                        log::once(
+                            "the game waits for the screen, so there are no frames in between",
+                        );
+                    }
+                    between.has_window = is_paced;
+                    1 + usize::from(is_paced)
+                }
+                _ => 1,
+            };
+            let timeline = state.submitter.timeline();
+            drop(state);
             // With the least that works, every frame can have to wait until the screen is done with an image. One that is held
             // back has another one, and so has the one after it.
-            let images =
-                limits.min_image_count.saturating_add(1).max(3) + if is_paced { 2 } else { 0 };
+            let held = if is_paced { AHEAD * per_frame } else { 0 };
+            let images = limits.min_image_count.saturating_add(1).max(3) + held as u32;
             let images = images.min(most);
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(surface)
@@ -412,7 +457,12 @@ impl Window {
                 .composite_alpha(alpha)
                 .present_mode(mode)
                 .clipped(true);
-            let clock = if self.is_main { Clock::new() } else { None };
+            let clock = if self.is_main {
+                screen::forget();
+                Clock::new()
+            } else {
+                None
+            };
             let clock = clock.filter(|clock| clock.can(surface));
             let timed = clock.and_then(|clock| {
                 let info = info.flags(Clock::FLAGS);
@@ -432,16 +482,20 @@ impl Window {
                 images: Vec::new(),
                 drawn: Vec::new(),
                 acquired: Vec::new(),
+                per_frame,
+                ready: VecDeque::new(),
             };
             let filled = self.fill(&mut made).and_then(|()| {
                 Ok(Display::start(Shown {
                     swap_chains: self.swap_chains.clone(),
                     chain,
                     acquired: made.acquired.iter().copied().collect(),
-                    timeline: live().state().submitter.timeline(),
+                    timeline,
                     pacer: is_paced.then(Pacer::new),
                     watch,
+                    per_frame,
                     ahead: 0,
+                    waiting: VecDeque::new(),
                     fits: true,
                 })?)
             });
@@ -470,14 +524,14 @@ impl Window {
         for _ in &chain.images {
             chain.drawn.push(semaphore()?);
         }
-        for _ in 0..SEMAPHORES {
+        for _ in 0..SEMAPHORES * chain.per_frame {
             chain.acquired.push(semaphore()?);
         }
         Ok(())
     }
 
-    /// The next image. `None` if there is none now.
-    fn image(&mut self, waits_for_screen: bool) -> Result<Option<Image>> {
+    /// The next images, as many as there are now, but not more than this. All of them are of the same swap chain.
+    fn images(&mut self, count: usize, waits_for_screen: bool) -> Result<Vec<Image>> {
         let suits = |chain: &Chain| chain.waits_for_screen == waits_for_screen;
         if !self.chain.as_ref().is_some_and(suits) {
             self.make_chain(waits_for_screen)?;
@@ -485,16 +539,19 @@ impl Window {
         // A window can change its size again and again, but not that quickly.
         const TRIES: usize = 3;
         for _ in 0..TRIES {
-            let Some(display) = self.chain.as_ref().and_then(|chain| chain.display.as_ref()) else {
-                // The window has no size.
-                return Ok(None);
+            // Otherwise, the window has no size.
+            let Some(chain) = &mut self.chain else {
+                return Ok(Vec::new());
             };
-            match display.image() {
-                Ok(next) => {
-                    if next.is_none() {
+            // A new one can have less for each frame.
+            let count = count.min(chain.per_frame);
+            match chain.wait(count) {
+                Ok(()) => {
+                    let count = count.min(chain.ready.len());
+                    if count == 0 {
                         log::once("a window keeps all its images, so frames are not shown");
                     }
-                    return Ok(next);
+                    return Ok(chain.ready.drain(..count).collect());
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.make_chain(waits_for_screen)?,
                 Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
@@ -508,7 +565,22 @@ impl Window {
                 }
             }
         }
-        Ok(None)
+        Ok(Vec::new())
+    }
+
+    /// When the game began with this frame, and for the one in between, half of the way to there from the last one. The second
+    /// is `None` if there is nothing sensible in between.
+    fn beginnings(&mut self, state: &mut State) -> (Option<Instant>, Option<Instant>) {
+        if !self.is_main {
+            return (None, None);
+        }
+        let begun = state.beginnings.take();
+        let last = std::mem::replace(&mut self.last, begun);
+        let between = begun.zip(last).and_then(|(begun, last)| {
+            let took = begun - last;
+            (took <= between::LONGEST).then(|| last + took / 2)
+        });
+        (begun, between)
     }
 
     fn present(&mut self, waits_for_screen: bool) -> Result<()> {
@@ -518,13 +590,33 @@ impl Window {
         let Some((Body::Image(texture), _)) = texture else {
             return Err("the back buffer is not ours".into());
         };
+        let mut state = live().state();
+        let (begun, begun_between) = self.beginnings(&mut state);
+        let between = if self.is_main {
+            let size = [self.description.Width, self.description.Height];
+            state.window = state.is_looking().then(|| BackBuffer {
+                object: self.back_buffer.clone(),
+                size,
+            });
+            state.make_between(texture)
+        } else {
+            None
+        };
         // The GPU works on the frame while this waits for an image. A frame that nobody can see is still drawn, because later
         // ones use what it leaves behind.
         // SAFETY: this adds no commands.
-        unsafe { live().state().submit(|_| Ok(()), &[], &[]) }?;
+        unsafe { state.submit(|_| Ok(()), &[], &[]) }?;
+        drop(state);
+        // What the images are made from, in order, and when the game began with it.
+        let between = between.filter(|_| begun_between.is_some());
+        let mut sources: Vec<_> = between
+            .iter()
+            .map(|between| (between.image(), begun_between))
+            .chain([(texture.image(), begun)])
+            .collect();
         let start = Instant::now();
-        let next = match self.image(waits_for_screen) {
-            Ok(next) => next,
+        let images = match self.images(sources.len(), waits_for_screen) {
+            Ok(images) => images,
             Err(error) if live().is_loss(&*error) || live().problem().is_some() => {
                 return Err(error);
             }
@@ -534,53 +626,64 @@ impl Window {
             }
             Err(error) => {
                 log::once(format_args!("a frame is not shown: {error}"));
-                None
+                Vec::new()
             }
         };
         let mut state = live().state();
         state.submitter.times.add(Part::Image, start);
-        let begun = if self.is_main {
-            state.beginnings.take()
-        } else {
-            None
-        };
-        let Some((image, chain)) = next.zip(self.chain.as_ref()) else {
+        let Some(chain) = self.chain.as_ref().filter(|_| !images.is_empty()) else {
             return state.end_frame();
         };
+        // If there is only one image, it is for the frame itself.
+        sources.drain(..sources.len() - images.len());
         let from = vk::Extent2D {
             width: self.description.Width,
             height: self.description.Height,
         };
         let record = |commands| {
-            // SAFETY: both images are alive, and nobody else uses the one of the window until it is shown.
-            unsafe {
-                blit(
-                    commands,
-                    (texture.image(), from),
-                    (chain.images[image.index], chain.extent),
-                )
-            };
+            for ((source, _), image) in sources.iter().zip(&images) {
+                let to = chain.images[image.index];
+                // SAFETY: both images are alive, and nobody else uses the one of the window until it is shown.
+                unsafe { blit(commands, (*source, from), (to, chain.extent)) };
+            }
             Ok(())
         };
-        let drawn = chain.drawn[image.index];
-        let waits = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(image.acquired)
-            .stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)];
-        let signals = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(drawn)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let waits: Vec<_> = images
+            .iter()
+            .map(|image| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(image.acquired)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            })
+            .collect();
+        let signals: Vec<_> = images
+            .iter()
+            .map(|image| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(chain.drawn[image.index])
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            })
+            .collect();
         // SAFETY: the commands are valid, and the semaphores are used once.
         unsafe { state.submit(record, &waits, &signals) }?;
         if let Some(display) = &chain.display {
-            display.show(Frame {
-                index: image.index,
-                drawn,
-                number: state.submitted(),
-                begun,
-            });
+            let places = [Place::Between, Place::After];
+            for (index, ((_, begun), image)) in sources.iter().zip(&images).enumerate() {
+                display.show(Frame {
+                    index: image.index,
+                    drawn: chain.drawn[image.index],
+                    number: state.submitted(),
+                    begun: *begun,
+                    place: if images.len() == 1 {
+                        Place::Alone
+                    } else {
+                        places[index]
+                    },
+                });
+            }
         }
         // The next frame gets new images.
-        if !image.fits && self.has_changed() {
+        if images.iter().any(|image| !image.fits) && self.has_changed() {
             self.drop_chain();
         }
         state.next_frame()
@@ -672,8 +775,21 @@ unsafe fn blit(
     }
 }
 
+/// The back buffer of the game's window goes away. Neither the window nor the state is locked.
+fn forget_window() {
+    reshade::forget_window();
+    let mut state = live().state();
+    let old = (state.window.take(), std::mem::take(&mut state.scene));
+    drop(state);
+    drop(old);
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
+        if self.is_main {
+            // ReShade only borrows the swap chain that this belongs to.
+            forget_window();
+        }
         self.drop_surface();
         if self.is_main {
             HAS_MAIN.store(false, Ordering::Relaxed);
@@ -729,6 +845,9 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
             return E_POINTER;
         };
         let description = at_least_one(description);
+        if self.window().is_main {
+            forget_window();
+        }
         let mut window = self.window();
         if let Some(problem) = live().problem() {
             return problem;
@@ -777,6 +896,11 @@ impl IDXGIVkSwapChain_Impl for Presenter_Impl {
         }
         if flags & DXGI_PRESENT_TEST.0 != 0 {
             return S_OK;
+        }
+        // This asks the swap chain for its back buffer, so the window must not be locked.
+        if reshade::is_there() && self.window().is_main {
+            // SAFETY: neither is the state.
+            unsafe { reshade::present() };
         }
         if let Err(error) = self.window().present(interval != 0) {
             log::once(format_args!("a frame is not shown: {error}"));

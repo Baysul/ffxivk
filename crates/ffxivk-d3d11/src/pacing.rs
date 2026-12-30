@@ -6,6 +6,7 @@
 //! the times between frames on the screen are the ones that the game counted with. That only works as intended if the screen
 //! waits for frames (a variable refresh rate). A screen with fixed times still rounds them.
 
+use crate::display::Place;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -23,6 +24,8 @@ const LEARNING: usize = 30;
 const PAUSE: Duration = Duration::from_millis(250);
 /// The most that a frame is held back.
 const MOST: Duration = Duration::from_millis(12);
+/// The same for a frame that comes right after the one in between, which is half a frame's time ahead of it.
+const MOST_AFTER: Duration = Duration::from_millis(60);
 /// Sleeping takes a little longer than asked for, under Wine about 80 µs.
 pub const AWAKE: Duration = Duration::from_micros(150);
 
@@ -112,6 +115,8 @@ pub struct Pacer {
     needed: Recent,
     /// How long after its beginning a frame is shown, in seconds.
     delay: Option<f64>,
+    /// When the last frame was shown, and when the game began with it.
+    last: Option<(Instant, Instant)>,
 }
 
 impl Pacer {
@@ -119,6 +124,7 @@ impl Pacer {
         Self {
             needed: Recent::new(),
             delay: None,
+            last: None,
         }
     }
 
@@ -126,24 +132,50 @@ impl Pacer {
     pub fn forget(&mut self) {
         self.needed.clear();
         self.delay = None;
+        self.last = None;
     }
 
     /// A frame is ready. Until when to wait before it is shown, if that makes sense.
-    pub fn ready(&mut self, begun: Option<Instant>) -> Option<Instant> {
+    pub fn ready(&mut self, begun: Option<Instant>, place: Place) -> Option<Instant> {
         let Some(begun) = begun else {
             self.forget();
             return None;
         };
         let now = Instant::now();
-        self.needed.add(now - begun);
+        let until = if place == Place::After {
+            // Both were ready at once, so the first of them decided already. If it was late, or if nothing is known yet, they are
+            // still as far from each other as they should be.
+            let until = self
+                .delay
+                .map(|delay| begun + Duration::from_secs_f64(delay));
+            let until = until.max(self.after(Some(begun)));
+            until.map(|until| until.min(now + MOST_AFTER))
+        } else {
+            self.needed.add(now.saturating_duration_since(begun));
+            self.delay().map(|delay| (begun + delay).min(now + MOST))
+        };
+        until.filter(|until| *until > now)
+    }
+
+    fn delay(&mut self) -> Option<Duration> {
         if self.needed.values.len() < LEARNING {
             return None;
         }
         let wanted = self.needed.at(IN_TIME)?.as_secs_f64();
         let delay = self.delay.get_or_insert(wanted);
         *delay += (wanted - *delay) * STEP;
-        let until = (begun + Duration::from_secs_f64(*delay)).min(now + MOST);
-        (until > now).then_some(until)
+        Some(Duration::from_secs_f64(*delay))
+    }
+
+    /// When a frame should come that has only to be as far from the last one as it was in the game.
+    pub fn after(&self, begun: Option<Instant>) -> Option<Instant> {
+        let ((shown, last), begun) = self.last.zip(begun)?;
+        Some(shown + begun.saturating_duration_since(last))
+    }
+
+    /// A frame is given to the window now.
+    pub fn shown(&mut self, begun: Option<Instant>) {
+        self.last = begun.map(|begun| (Instant::now(), begun));
     }
 }
 

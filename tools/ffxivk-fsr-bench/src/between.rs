@@ -8,7 +8,7 @@ use ash::vk;
 use ffxivk_upscale::{
     ffx::{self, Coords, Dimensions, Resource, generation_flags},
     fsr::Library,
-    generation::{Camera, Options, Pictures, Scene},
+    generation::{Options, Scene},
 };
 use half::f16;
 use std::process::ExitCode;
@@ -163,30 +163,30 @@ fn case(
             jitter: Coords::default(),
             motion_scale: Coords { x: 1.0, y: 1.0 },
             milliseconds: 10.0,
-            camera: Camera {
-                position: [0.0; 3],
-                up: [0.0, 1.0, 0.0],
-                right: [1.0, 0.0, 0.0],
-                forward: [0.0, 0.0, -1.0],
-                near: f32::MAX,
-                far: 0.1,
-                fov_vertical: 0.78,
-            },
-            is_new: frame == 0,
+            near: f32::MAX,
+            far: 0.1,
+            fov_vertical: 0.78,
+            is_new: false,
         };
-        let pictures = Pictures {
-            finished: read(finished, ffx::format::R8G8B8A8_UNORM),
-            without_ui: read(without_ui, ffx::format::R8G8B8A8_UNORM),
-            between: Resource::image(
-                between.handle,
-                ffx::format::R8G8B8A8_UNORM,
-                size,
-                ffx::usage::UNORDERED_ACCESS,
-                ffx::state::UNORDERED_ACCESS,
-            ),
-        };
+        let [finished, without_ui] =
+            [finished, without_ui].map(|image| read(image, ffx::format::R8G8B8A8_UNORM));
+        let output = Resource::image(
+            between.handle,
+            ffx::format::R8G8B8A8_UNORM,
+            size,
+            ffx::usage::UNORDERED_ACCESS,
+            ffx::state::UNORDERED_ACCESS,
+        );
+        let mut is_there = false;
         // SAFETY: the images are alive and in the states the descriptors give.
-        times.push(gpu.run(|commands| unsafe { generator.record(commands, &scene, &pictures) })?);
+        times.push(gpu.run(|commands| unsafe {
+            generator.prepare(commands, &scene, without_ui)?;
+            is_there = generator.generate(commands, finished, output)?;
+            Ok(())
+        })?);
+        if is_there != (frame > 0) {
+            return Err("only the first frame has none before it".into());
+        }
     }
     let have = gpu.download(&between, 4)?;
     drop(generator);

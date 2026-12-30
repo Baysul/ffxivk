@@ -5,6 +5,7 @@
 //! - `engine=off`, or the names of single parts, as for `FFXIVK_ENGINE`
 //! - `times=gpu`, as for `FFXIVK_TIMES`
 //! - `pacing=off`, as for `FFXIVK_PACING`
+//! - `between=off`: no frames in between, if there are any
 //!
 //! While there is such a file, even an empty one, the log gets the times every second. It only counts for a minute after it was
 //! written, so whoever measures has to write it again and again. So everything is as usual again soon after a script crashed,
@@ -14,7 +15,7 @@
 //! A thread looks for the file, but only the render thread changes something, between two frames. So each time in the log is
 //! about one state, and each frame is measured as a whole.
 
-use crate::{is_named, is_wanted_in_engine, log, pacing};
+use crate::{between, is_named, is_wanted_in_engine, log, pacing};
 use std::{
     fs, io,
     path::Path,
@@ -34,6 +35,8 @@ pub struct Wanted {
     pub has_gpu_times: bool,
     /// Frames are shown as soon as they are ready.
     has_no_pacing: bool,
+    /// Only frames that the game drew are shown.
+    has_none_between: bool,
     /// The parts of the engine that should be its own.
     engine: String,
 }
@@ -61,6 +64,7 @@ fn read(path: &Path) -> Option<Wanted> {
             Some(("engine", names)) => wanted.engine = names.into(),
             Some(("times", "gpu")) => wanted.has_gpu_times = true,
             Some(("pacing", "off")) => wanted.has_no_pacing = true,
+            Some(("between", "off")) => wanted.has_none_between = true,
             _ if line.trim().is_empty() => {}
             _ => log::once(format_args!("control: {line:?} means nothing")),
         }
@@ -72,12 +76,18 @@ impl Wanted {
     pub fn choose_pacing(&self) {
         let is_on = pacing::is_wanted() && !self.has_no_pacing;
         pacing::turn(is_on);
+        between::turn(!self.has_none_between);
         log::write(format_args!(
-            "control: frames are {}",
+            "control: frames are {}{}",
             if is_on {
                 "held back"
             } else {
                 "shown when they are ready"
+            },
+            if self.has_none_between {
+                ", none in between"
+            } else {
+                ""
             }
         ));
     }

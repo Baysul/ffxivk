@@ -225,6 +225,9 @@ pub struct Options {
     pub keeps_depth_bits: bool,
     /// About how many bytes of the GPU's memory to use at most. `None` for as much as there is.
     pub most_memory: Option<u64>,
+    /// Pictures of 8 bits for each color that something is drawn to can also be drawn to in sRGB. D3D11 only allows that for the
+    /// images of a window, but effects of others want it for all.
+    pub has_srgb_targets: bool,
 }
 
 pub struct Device {
@@ -766,7 +769,16 @@ impl Device {
         };
         let is_depth = bind & BIND_DEPTH_STENCIL != 0;
         let format = format::image(dxgi, is_depth).ok_or_else(|| format!("DXGI format {dxgi}"))?;
-        let family = if is_depth { &[] } else { format::family(dxgi) };
+        let family = if is_depth {
+            &[]
+        } else if self.options.has_srgb_targets && bind & BIND_RENDER_TARGET != 0 {
+            match format::with_srgb(dxgi) {
+                [] => format::family(dxgi),
+                both => both,
+            }
+        } else {
+            format::family(dxgi)
+        };
         let is_packed = format == format::DEPTH_STENCIL;
         // Copies of a part of it are not possible in D3D11, and the game has no such texture with more than one part.
         let can_round = is_packed && kind == vk::ImageType::TYPE_2D && shape.parts() == 1;
