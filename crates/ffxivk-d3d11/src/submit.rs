@@ -387,12 +387,17 @@ impl Submitter {
             .command_buffer_infos(&buffers)
             .signal_semaphore_infos(&signals)];
         let gpu = self.device.gpu;
+        let requested = Instant::now();
+        let queue = gpu.queue();
+        let acquired = Instant::now();
         // SAFETY: everything is recorded, and the semaphores are alive.
         unsafe {
             gpu.device()
-                .queue_submit2(*gpu.queue(), &submit, vk::Fence::null())
+                .queue_submit2(*queue, &submit, vk::Fence::null())
         }?;
-        self.times.add(Part::Submit, start);
+        let done = Instant::now();
+        drop(queue);
+        self.times.submitted(start, requested, acquired, done);
         self.busy.push_back(Submitted {
             number,
             commands: all,

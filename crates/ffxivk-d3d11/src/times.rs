@@ -8,6 +8,7 @@
 use crate::{control, log, overlay::numbers, screen::seen};
 use ffxivk_backend::{Device, device::FRAMES, pipelines::take_waits};
 use std::time::{Duration, Instant};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 /// What the render thread does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,16 @@ const EVERY: Duration = Duration::from_secs(5);
 const EVERY_WHEN_WATCHED: Duration = Duration::from_secs(1);
 /// How many kinds of steps the log gets.
 const MOST_STEPS: usize = 60;
+/// Keep just the slowest individual submission per interval, even if it was in a shorter frame.
+const SLOW_SUBMIT: Duration = Duration::from_millis(20);
+
+struct SlowSubmit {
+    start: Instant,
+    requested: Instant,
+    acquired: Instant,
+    done: Instant,
+    thread: u32,
+}
 
 /// How many frames after a change do not count. The GPU times of a frame are only known when the GPU is done with it, so until
 /// then, those of frames from before the change arrive.
@@ -54,6 +65,7 @@ pub struct Times {
     /// How long each frame took.
     frames: Vec<Duration>,
     longest: (Duration, Parts),
+    slow_submit: Option<SlowSubmit>,
 }
 
 type Parts = [Duration; NAMES.len()];
@@ -72,11 +84,39 @@ impl Times {
             current: Parts::default(),
             frames: Vec::new(),
             longest: Default::default(),
+            slow_submit: None,
         }
     }
 
     pub fn add(&mut self, part: Part, since: Instant) {
         self.current[part as usize] += since.elapsed();
+    }
+
+    /// Presentation takes the same queue. A long wait for it and a slow driver call need different fixes.
+    pub fn submitted(
+        &mut self,
+        start: Instant,
+        requested: Instant,
+        acquired: Instant,
+        done: Instant,
+    ) {
+        let took = done - start;
+        self.current[Part::Submit as usize] += took;
+        if took >= SLOW_SUBMIT
+            && self
+                .slow_submit
+                .as_ref()
+                .is_none_or(|s| took > s.done - s.start)
+        {
+            self.slow_submit = Some(SlowSubmit {
+                start,
+                requested,
+                acquired,
+                done,
+                // SAFETY: the calling thread is alive.
+                thread: unsafe { GetCurrentThreadId() },
+            });
+        }
     }
 
     /// A frame is over.
@@ -165,6 +205,16 @@ impl Times {
             if let Some(seen) = seen().take(elapsed) {
                 log::write(seen);
             }
+            if let Some(s) = &self.slow_submit {
+                log::write(format_args!(
+                    "slowest submit on Windows thread {} ended {:.1} ms ago: prepare {:.3}, queue lock {:.3}, vkQueueSubmit2 {:.3} ms",
+                    s.thread,
+                    milliseconds(s.done.elapsed()),
+                    milliseconds(s.requested - s.start),
+                    milliseconds(s.acquired - s.requested),
+                    milliseconds(s.done - s.acquired),
+                ));
+            }
             let steps = self.device.gpu_times.take();
             if !steps.is_empty() {
                 let all = steps.iter().map(|(_, sum)| sum.nanoseconds).sum::<u64>();
@@ -188,6 +238,7 @@ impl Times {
         self.frames.clear();
         self.parts = Parts::default();
         self.longest = Default::default();
+        self.slow_submit = None;
         seen().take(Duration::ZERO);
     }
 }
