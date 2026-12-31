@@ -716,7 +716,7 @@ impl Window {
                 is_srgb: is_srgb_format(chain.format),
             };
             let facts = Facts {
-                has_generation: state.between.is_some() || state.parked.is_some(),
+                generators: state.generators(),
                 wants_generation: Between::is_wanted().0,
                 has_reshade: reshade::is_there(),
                 wants_reshade: reshade::is_wanted(),

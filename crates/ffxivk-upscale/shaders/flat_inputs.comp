@@ -1,0 +1,30 @@
+#version 450
+
+// Depth and motion as Apex wants them: at the size of the finished picture, the depth as a colour, and the motion in its pixels.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depthTexture;
+layout(set = 0, binding = 1) uniform sampler2D motionTexture;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D depthImage;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D motionImage;
+
+layout(push_constant) uniform Sizes
+{
+    ivec2 whole;
+    // The part of each texture that the game drew to.
+    ivec2 depthSize;
+    ivec2 motionSize;
+    vec2 motionScale;
+} sizes;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, sizes.whole))) return;
+    vec2 place = (vec2(pixel) + 0.5) / vec2(sizes.whole);
+    float depth = texelFetch(depthTexture, ivec2(place * vec2(sizes.depthSize)), 0).r;
+    vec2 motion = texelFetch(motionTexture, ivec2(place * vec2(sizes.motionSize)), 0).xy;
+    imageStore(depthImage, pixel, vec4(depth));
+    imageStore(motionImage, pixel, vec4(motion * sizes.motionScale, 0.0, 0.0));
+}

@@ -1,4 +1,4 @@
-//! The switch for FSR 4. It changes the game's own setting "Graphics upscaling", where the game believes that ours is DLSS. So
+//! The switch for our upscalers. It changes the game's own setting "Graphics upscaling", where the game believes that ours is DLSS. So
 //! its settings window always says the same as our panel, and the game makes its textures anew by itself.
 //!
 //! Only the game's main thread looks at the setting, because that one also makes, changes and removes it.
@@ -7,7 +7,13 @@ use super::{
     look::State,
     panel::{BROKEN, NOT_LOADED},
 };
-use crate::{dlss, live::MEMORY, log, upscale::Fsr};
+use crate::{
+    choices::{self, Named as _, Turn, Upscaler},
+    dlss,
+    live::MEMORY,
+    log,
+    upscale::{self, Upscalers},
+};
 use ffxivk_cmd_ir::{Address, Memory as _};
 use ffxivk_core::{program::Searched, targets::settings as targets};
 use std::sync::{
@@ -65,7 +71,7 @@ pub fn find(program: &Searched) {
     };
     match find() {
         Ok(found) => _ = GAME.set(found),
-        Err(error) => log::write(format_args!("no switch for FSR: {error}")),
+        Err(error) => log::write(format_args!("no switch for the upscaler: {error}")),
     }
 }
 
@@ -117,7 +123,11 @@ pub fn look() {
 
 pub fn state() -> State {
     if !dlss::is_there() {
-        return if Fsr::is_wanted() { BROKEN } else { NOT_LOADED };
+        return if upscale::is_wanted() {
+            BROKEN
+        } else {
+            NOT_LOADED
+        };
     }
     match SEEN.load(Ordering::Relaxed) {
         FSR_1 => State::Switch(false),
@@ -126,9 +136,46 @@ pub fn state() -> State {
     }
 }
 
-/// Chooses the other one. Only for the game's main thread. Nothing of ours may be locked: the game and plugins hear of the
+/// The upscaler that is at work, as far as anybody can tell.
+pub fn at_work() -> Option<Upscaler> {
+    let is_on = state() == State::Switch(true);
+    dlss::upscalers().filter(|_| is_on).map(Upscalers::chosen)
+}
+
+/// Goes to the upscaler before or after this one that there is. Between the last and the first one is the game's own. Only for the
+/// game's main thread, as [`change`].
+pub fn turn(turn: Turn) {
+    let Some(upscalers) = dlss::upscalers() else {
+        return;
+    };
+    look();
+    let all = Upscaler::ALL.iter().map(|(upscaler, _)| *upscaler);
+    let there: Vec<_> = all.filter(|upscaler| upscalers.has(*upscaler)).collect();
+    let next = beside(&there, at_work(), turn);
+    if let Some(next) = next {
+        choices::change(|choices| choices.upscaler = next);
+    }
+    if next.is_none() || at_work().is_none() {
+        change();
+    }
+}
+
+/// The one before or after `now`, if there is one. `None` is between the last and the first one.
+pub fn beside<T: Copy + PartialEq>(all: &[T], now: Option<T>, turn: Turn) -> Option<T> {
+    // With `None` as the first place.
+    let count = all.len() + 1;
+    let at = now.and_then(|now| all.iter().position(|one| *one == now));
+    let at = at.map_or(0, |at| at + 1);
+    let next = match turn {
+        Turn::On => (at + 1) % count,
+        Turn::Back => (at + count - 1) % count,
+    };
+    next.checked_sub(1).and_then(|at| all.get(at)).copied()
+}
+
+/// Turns ours on or off. Only for the game's main thread. Nothing of ours may be locked: the game and plugins hear of the
 /// change before this returns, and can wait for the render thread.
-pub fn change() {
+fn change() {
     look();
     let State::Switch(is_on) = state() else {
         return;
@@ -142,6 +189,6 @@ pub fn change() {
     look();
     log::write(format_args!(
         "the game's upscaling is {} now",
-        if is_on { "its own" } else { "FSR 4" }
+        if is_on { "its own" } else { "ours" }
     ));
 }

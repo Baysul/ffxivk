@@ -1,9 +1,16 @@
 //! FSR in the running game.
+//!
+//! The player can choose another one while the game runs. The game only knows that there is DLSS. If the scene has to be drawn at
+//! another size for that, it has to hear of it first, see [`crate::dlss::ask_again`], and frames of the old size still come for a
+//! while.
 
 use crate::{
     between::Kind,
+    choices::{self, Preset, Upscaler as Choice},
+    dlss,
     live::{State, live},
     log,
+    stretch::stretch_frame,
     tones::{Picture, Tones, Wanted},
 };
 use ash::vk;
@@ -39,9 +46,40 @@ pub const fn planes(is_inverted: bool) -> (f32, f32) {
 /// AMD's library, which the user has to put next to the game's program.
 const LIBRARY: &str = "amd_fidelityfx_upscaler_vk.dll";
 
-pub struct Fsr {
+/// AMD's library with all of its versions of FSR for this GPU, the newest first.
+struct Fsr {
     library: Library,
-    pub version: Version,
+    versions: Vec<Version>,
+    /// The only one to use, if somebody wants to know what it does.
+    exact: Option<Version>,
+}
+
+/// What there is to upscale with.
+pub struct Upscalers {
+    /// The player can choose. Otherwise there is only FSR 4, as the game wants it.
+    is_free: bool,
+    fsr: Fsr,
+}
+
+/// What the player chose, as far as it is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    pub upscaler: Choice,
+    pub preset: Preset,
+}
+
+impl Setting {
+    /// The size to draw at for this output, if it is always the same. The game only takes the height, and makes the width of it as
+    /// here.
+    pub fn size(self, output: [u32; 2]) -> Option<[u32; 2]> {
+        let ratio = self.preset.ratio()?;
+        let [_, height] = divided(output, ratio);
+        Some([(output[0] * height / output[1].max(1)).max(1), height])
+    }
+}
+
+pub fn divided(size: [u32; 2], by: f32) -> [u32; 2] {
+    size.map(|length| (length as f32 / by).round().max(1.0) as u32)
 }
 
 pub fn device() -> ffx::DeviceContext {
@@ -121,9 +159,9 @@ unsafe extern "system" fn make_small_pool(
     }
 }
 
-struct View(vk::ImageView);
+struct ImageView(vk::ImageView);
 
-impl Drop for View {
+impl Drop for ImageView {
     fn drop(&mut self) {
         // SAFETY: the library does not use it any more, and the GPU is done with it.
         unsafe { live().device.gpu.device().destroy_image_view(self.0, None) };
@@ -138,24 +176,18 @@ unsafe extern "system" fn destroy_view_later(
     _: *const vk::AllocationCallbacks<'_>,
 ) {
     if view != vk::ImageView::null() {
-        live().device.discard_later(View(view));
+        live().device.discard_later(ImageView(view));
     }
 }
 
-impl Fsr {
-    /// Whether somebody wants the library to be loaded.
-    pub fn is_wanted() -> bool {
-        std::env::var("FFXIVK_FSR").is_ok_and(|wanted| !["", "0", "off"].contains(&&*wanted))
-    }
+/// Whether somebody wants the game to have an upscaler of ours.
+pub fn is_wanted() -> bool {
+    std::env::var("FFXIVK_FSR").is_ok_and(|wanted| !["", "0", "off"].contains(&&*wanted))
+}
 
-    /// Loads the library if `FFXIVK_FSR` is there. It is `on` for the newest version that the library has for this GPU, or
-    /// the name of another one.
-    pub fn load() -> Result<Self> {
-        let wanted = std::env::var("FFXIVK_FSR");
-        let wanted = wanted.map_err(|_| "FFXIVK_FSR is not set")?;
-        if ["", "0", "off"].contains(&&*wanted) {
-            return Err("FFXIVK_FSR turns it off".into());
-        }
+impl Fsr {
+    /// `wanted` is `on`, or the name of the only version to use.
+    fn load(wanted: &str) -> Result<Self> {
         if !live().device.gpu.has_derivatives() {
             return Err("the GPU has no derivatives in compute shaders".into());
         }
@@ -168,30 +200,117 @@ impl Fsr {
         };
         let names: Vec<_> = versions.iter().map(|version| &*version.name).collect();
         let names = names.join(", ");
-        let version = versions
-            .iter()
-            .find(|version| wanted == "on" || wanted == version.name);
-        let version = version.cloned();
-        let version = version.ok_or_else(|| format!("{LIBRARY} only has {names:?}"))?;
-        Ok(Self { library, version })
+        log::write(format_args!("{LIBRARY} has FSR {names}"));
+        let exact = versions.iter().find(|version| version.name == wanted);
+        let exact = exact.cloned();
+        if wanted != "on" && exact.is_none() {
+            return Err(format!("{LIBRARY} only has {names:?}").into());
+        }
+        Ok(Self {
+            library,
+            versions,
+            exact,
+        })
     }
 
-    /// The game can draw at every size up to that of the output. `flags` are those of DLSS.
-    pub fn start(&'static self, output: [u32; 2], flags: u32) -> Result<Upscaling> {
+    fn version(&self, upscaler: Choice) -> Option<&Version> {
+        // The best known one, or else the newest of its kind.
+        let (best, start) = match upscaler {
+            Choice::Fsr4 => ("4.1.2", "4."),
+            Choice::Fsr3 => ("3.1.6", "3."),
+        };
+        let find = |is_it: &dyn Fn(&str) -> bool| self.versions.iter().find(|one| is_it(&one.name));
+        self.exact
+            .as_ref()
+            .or_else(|| find(&|name| name == best))
+            .or_else(|| find(&|name| name.starts_with(start)))
+    }
+}
+
+impl Upscalers {
+    /// Loads what there is if `FFXIVK_FSR` is there. It is `on`, or the name of the only version of FSR to use.
+    pub fn load() -> Result<Self> {
+        if !is_wanted() {
+            return Err("FFXIVK_FSR is not on".into());
+        }
+        let wanted = std::env::var("FFXIVK_FSR")?;
+        let fsr = Fsr::load(&wanted)?;
+        let is_free = std::env::var_os("FFXIVK_UPSCALERS").is_none_or(|wanted| wanted != "off");
+        let all = Self { is_free, fsr };
+        if !Choice::Fsr4.and_others().any(|upscaler| all.has(upscaler)) {
+            return Err("nothing to upscale with".into());
+        }
+        Ok(all)
+    }
+
+    pub fn has(&self, upscaler: Choice) -> bool {
+        (self.is_free || upscaler == Choice::Fsr4) && self.fsr.version(upscaler).is_some()
+    }
+
+    /// The one that the player chose, or the next one that is there.
+    pub fn chosen(&self) -> Choice {
+        let wanted = choices::get().upscaler;
+        let mut all = wanted.and_others();
+        all.find(|upscaler| self.has(*upscaler)).unwrap_or(wanted)
+    }
+
+    /// Whether the player can choose the size of the scene.
+    pub fn has_presets(&self) -> bool {
+        self.is_free && dlss::has_sizes()
+    }
+
+    /// What the player chose now.
+    pub fn setting(&self) -> Setting {
+        Setting {
+            upscaler: self.chosen(),
+            preset: if self.has_presets() {
+                choices::get().preset
+            } else {
+                Preset::Auto
+            },
+        }
+    }
+
+    pub fn name(&self, upscaler: Choice) -> String {
+        let version = self.fsr.version(upscaler);
+        version.map_or_else(
+            || "nothing".into(),
+            |version| format!("FSR {}", version.name),
+        )
+    }
+
+    /// `flags` are those of DLSS. If the scene `is_whole`, the game never draws it smaller, whatever the player chose.
+    pub fn start(&'static self, output: [u32; 2], flags: u32, is_whole: bool) -> Result<Upscaling> {
+        if output.contains(&0) {
+            return Err(format!("the output is {output:?}").into());
+        }
+        let view = View {
+            output,
+            flags,
+            is_whole,
+        };
+        let setting = self.setting();
+        self.make(view, setting, view.size(setting))
+    }
+
+    /// `render` is the size to draw at. Without one, the game can draw at every size up to that of the output.
+    fn make(
+        &'static self,
+        view: View,
+        setting: Setting,
+        render: Option<[u32; 2]>,
+    ) -> Result<Upscaling> {
         /// `NVSDK_NGX_DLSS_Feature_Flags`
         const IS_HDR: u32 = 1 << 0;
         const LOW_RESOLUTION_MOTION: u32 = 1 << 1;
         const JITTERED_MOTION: u32 = 1 << 2;
         const INVERTED_DEPTH: u32 = 1 << 3;
+        let View { output, flags, .. } = view;
         let has = |flag: u32| flags & flag != 0;
-        if output.contains(&0) {
-            return Err(format!("the output is {output:?}").into());
-        }
         // The game has no exposure for it, and FSR 4 does not work without one.
-        let mut ours = create_flags::AUTO_EXPOSURE
-            | create_flags::DYNAMIC_RESOLUTION
-            | create_flags::DEPTH_INFINITE;
+        let mut ours = create_flags::AUTO_EXPOSURE | create_flags::DEPTH_INFINITE;
         for (is_set, flag) in [
+            (render.is_none(), create_flags::DYNAMIC_RESOLUTION),
             (
                 std::env::var_os("FFXIVK_FSR_CHECKS").is_some(),
                 create_flags::DEBUG_CHECKING,
@@ -207,29 +326,32 @@ impl Fsr {
                 ours |= flag;
             }
         }
+        let largest = render.unwrap_or(output);
         log::write(format_args!(
-            "FSR {} for {output:?}, with DLSS's flags {flags:#x}",
-            self.version.name
+            "{} for {output:?}, drawn at {}{largest:?}, with DLSS's flags {flags:#x}",
+            self.name(setting.upscaler),
+            if render.is_none() { "up to " } else { "" },
         ));
+        let version = self.fsr.version(setting.upscaler);
+        let version = version.ok_or("it is not there")?;
         let history = |is_linear: bool| -> Result<History> {
             let kind = if is_linear {
                 create_flags::HIGH_DYNAMIC_RANGE
             } else {
                 create_flags::NON_LINEAR_COLOR
             };
-            let whole = dimensions(output);
             let options = Options {
-                version: self.version.id,
+                version: version.id,
                 flags: ours | kind,
-                render: whole,
-                display: whole,
+                render: dimensions(largest),
+                display: dimensions(output),
                 message: Some(message),
             };
             // SAFETY: the device stays until the process ends, and has what the library needs if the GPU does.
-            let upscaler = unsafe { self.library.upscaler(device(), &options) }?;
+            let upscaler = unsafe { self.fsr.library.upscaler(device(), &options) }?;
             Ok(History {
                 upscaler,
-                whole,
+                whole: dimensions(output),
                 is_linear,
                 is_inverted: has(INVERTED_DEPTH),
                 has_whole_motion: !has(LOW_RESOLUTION_MOTION),
@@ -254,7 +376,12 @@ impl Fsr {
                 .ok()
         });
         Ok(Upscaling {
-            output,
+            upscalers: self,
+            view,
+            setting,
+            largest,
+            failed: None,
+            waited: 0,
             late,
             early,
         })
@@ -283,16 +410,42 @@ unsafe extern "C" fn message(_kind: u32, text: *const u16) {
     log::once(format_args!("FSR says: {}", text.trim_end()));
 }
 
+/// What the game says about a view when it wants it to be upscaled.
+#[derive(Clone, Copy)]
+struct View {
+    output: [u32; 2],
+    /// Those of DLSS.
+    flags: u32,
+    /// It is never drawn smaller.
+    is_whole: bool,
+}
+
+impl View {
+    /// The size that the game draws at, if it is always the same.
+    fn size(self, setting: Setting) -> Option<[u32; 2]> {
+        let size = setting.size(self.output);
+        size.map(|size| if self.is_whole { self.output } else { size })
+    }
+}
+
 /// One view that is upscaled.
 pub struct Upscaling {
-    output: [u32; 2],
+    upscalers: &'static Upscalers,
+    view: View,
+    /// What this was made for, and the largest size that it can upscale.
+    setting: Setting,
+    largest: [u32; 2],
+    /// What could not be made in place of this. It is not tried again.
+    failed: Option<Setting>,
+    /// How many frames came since the player chose something else that do not have the size for that.
+    waited: u32,
     /// For the picture that the game wants to be upscaled.
     late: History,
     /// For the one from before tone mapping, if that is wanted.
     early: Option<Early>,
 }
 
-/// FSR at one place in the frame, with what it knows from the frames before.
+/// An upscaler at one place in the frame, with what it knows from the frames before.
 struct History {
     upscaler: Upscaler<'static>,
     /// Of what it makes.
@@ -372,13 +525,64 @@ impl Upscaling {
         }
     }
 
+    /// Changes to what the player chose, once the frames have the size for it. For another size, the game usually lets go of this
+    /// one and wants a new one before that happens here.
+    fn follow_choice(&mut self, size: [u32; 2]) {
+        /// The game does not draw at the size that it was told. Then the upscaler has to take what comes.
+        const PATIENCE: u32 = 30;
+        let wanted = self.upscalers.setting();
+        // Whoever chooses something else in between can try it again.
+        self.failed = self.failed.filter(|failed| *failed == wanted);
+        let is_too_large = !self.has_room(size);
+        if wanted == self.setting && !is_too_large || self.failed == Some(wanted) {
+            return;
+        }
+        let render = self.view.size(wanted);
+        // If it is too small for the frames, it has to take every size.
+        let fits = render.is_none_or(|render| render == size);
+        let is_same_size = self.view.size(self.setting) == render;
+        if is_same_size && wanted.upscaler == self.setting.upscaler && !is_too_large {
+            self.setting = wanted;
+            return;
+        }
+        if !(fits && is_same_size) && !is_too_large && self.waited < PATIENCE {
+            self.waited += 1;
+            return;
+        }
+        if !fits {
+            log::write(format_args!(
+                "the game draws at {size:?} and not at {render:?}"
+            ));
+        }
+        let render = render.filter(|_| fits);
+        match self.upscalers.make(self.view, wanted, render) {
+            // The GPU can still be working on the last frames.
+            Ok(new) => live().device.discard_later(std::mem::replace(self, new)),
+            Err(error) => {
+                log::write(format_args!("the upscaler stays as it is: {error}"));
+                self.failed = Some(wanted);
+            }
+        }
+    }
+
+    /// Whether a frame of this size can be upscaled with what is there.
+    fn has_room(&self, size: [u32; 2]) -> bool {
+        (0..2).all(|axis| size[axis] <= self.largest[axis])
+    }
+
     pub fn run(&mut self, frame: &Frame) -> Result<()> {
+        let size = frame.size;
+        let fits = (0..2).all(|axis| (1..=self.view.output[axis]).contains(&size[axis]));
+        if !fits {
+            return Err(format!("{size:?} is drawn for {:?}", self.view.output).into());
+        }
+        self.follow_choice(size);
         let mut state = live().state();
         self.upscale(&mut state, frame)?;
         state.prepare_between(
             frame,
             Kind {
-                output: self.output,
+                output: self.view.output,
                 is_inverted: self.late.is_inverted,
                 has_whole_motion: self.late.has_whole_motion,
                 has_jittered_motion: self.late.has_jittered_motion,
@@ -388,15 +592,10 @@ impl Upscaling {
     }
 
     fn upscale(&mut self, state: &mut State, frame: &Frame) -> Result<()> {
-        let size = frame.size;
-        let fits = (0..2).all(|axis| (1..=self.output[axis]).contains(&size[axis]));
-        if !fits {
-            return Err(format!("{size:?} is drawn for {:?}", self.output).into());
-        }
-        if frame.output.flat_size() != Some(self.output) {
+        if frame.output.flat_size() != Some(self.view.output) {
             return Err(format!(
                 "the output is {:?}, expected {:?}",
-                frame.output.shape, self.output
+                frame.output.shape, self.view.output
             )
             .into());
         }
@@ -408,7 +607,9 @@ impl Upscaling {
             }
             return Err("tone mapping is left out".into());
         }
-        if let Some(early) = self.early.take() {
+        if self.has_room(frame.size)
+            && let Some(early) = self.early.take()
+        {
             let mut has_original = true;
             match self.run_early(early, state, &tones, frame, &mut has_original) {
                 Ok(()) => return Ok(()),
@@ -421,6 +622,11 @@ impl Upscaling {
         } else if !tones.draw(state) {
             self.forget();
             return Err("tone mapping is left out".into());
+        }
+        if !self.has_room(frame.size) {
+            log::once("the upscaler is too small for a frame, which is only made larger");
+            self.forget();
+            return stretch_frame(state, frame, self.view.output);
         }
         self.late.run(state, frame, &frame.color, &frame.output)
     }
@@ -542,6 +748,7 @@ impl History {
         let now = Instant::now();
         let elapsed = since.map_or(1.0 / 60.0, |since| (now - since).as_secs_f32());
         let size = dimensions(frame.size);
+        let motion = self.size_of_motion(size);
         let input = |texture| resource(texture, ffx::usage::READ_ONLY, size);
         let pair = |[x, y]: [f32; 2]| Coords { x, y };
         let dispatch = ffx::DispatchUpscale {
@@ -549,11 +756,7 @@ impl History {
             command_buffer: vk::CommandBuffer::null(),
             color: input(color)?,
             depth: input(&frame.depth)?,
-            motion_vectors: resource(
-                &frame.motion,
-                ffx::usage::READ_ONLY,
-                self.size_of_motion(size),
-            )?,
+            motion_vectors: resource(&frame.motion, ffx::usage::READ_ONLY, motion)?,
             exposure: Resource::NONE,
             reactive: Resource::NONE,
             transparency_and_composition: Resource::NONE,

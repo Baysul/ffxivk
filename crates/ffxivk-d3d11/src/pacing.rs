@@ -6,7 +6,7 @@
 //! the times between frames on the screen are the ones that the game counted with. That only works as intended if the screen
 //! waits for frames (a variable refresh rate). A screen with fixed times still rounds them.
 
-use crate::display::Place;
+use crate::{anti_lag, display::Place};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -83,7 +83,8 @@ impl Recent {
 
 /// When the game began with its frames.
 pub struct Beginnings {
-    /// When the engine handed over the queue of the last one. That is when it began with the next one.
+    /// When the engine handed over the queue of the last one. That is when it began with the next one, unless the driver held it
+    /// back.
     handed: Option<Instant>,
     begun: Option<Instant>,
 }
@@ -101,7 +102,8 @@ impl Beginnings {
         self.begun = self
             .handed
             .replace(now)
-            .filter(|before| now - *before <= PAUSE);
+            .filter(|before| now - *before <= PAUSE)
+            .map(|before| anti_lag::begun_after(before, now));
     }
 
     /// When the game began with the frame that is shown now. None after a pause, and if there was no queue for it.

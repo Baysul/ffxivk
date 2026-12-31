@@ -19,7 +19,8 @@ use std::{
 use windows::Win32::{
     Foundation::{CloseHandle, FILETIME, HANDLE},
     System::Threading::{
-        GetSystemTimes, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        GetCurrentThreadId, GetSystemTimes, GetThreadTimes, OpenThread,
+        THREAD_QUERY_LIMITED_INFORMATION,
     },
 };
 
@@ -209,6 +210,17 @@ pub fn follow(main: u32) {
     MAIN.store(main, Ordering::Relaxed);
 }
 
+/// Whether this is the game's main thread. Nobody knows before there is a window.
+pub fn is_main_thread() -> bool {
+    // SAFETY: this only asks.
+    MAIN.load(Ordering::Relaxed) == unsafe { GetCurrentThreadId() }
+}
+
+/// Whether this is surely another thread than the game's main thread.
+pub fn is_side_thread() -> bool {
+    MAIN.load(Ordering::Relaxed) != 0 && !is_main_thread()
+}
+
 /// Has the thread work, or wait. The first time starts it.
 pub fn turn(on: bool) {
     if IS_WANTED.swap(on, Ordering::Relaxed) == on || !on {
@@ -228,6 +240,13 @@ pub fn turn(on: bool) {
             IS_WANTED.store(false, Ordering::Relaxed);
             log::once(format_args!("nobody counts for the display: {error}"));
         }
+    }
+}
+
+/// Has the thread look at once whether there is something to save, also if it waits.
+pub fn wake() {
+    if let Some(thread) = &*THREAD.lock().unwrap_or_else(PoisonError::into_inner) {
+        thread.unpark();
     }
 }
 
@@ -303,7 +322,12 @@ impl Watch {
                 self.ask();
             }
             turn = turn.wrapping_add(1);
-            thread::sleep(SAMPLE);
+            // Somebody can wake it to save something, but the next sample still comes at its time.
+            let next = Instant::now() + SAMPLE;
+            while let Some(left) = next.checked_duration_since(Instant::now()) {
+                thread::park_timeout(left);
+                choices::save();
+            }
         }
     }
 

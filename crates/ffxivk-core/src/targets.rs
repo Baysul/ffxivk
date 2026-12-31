@@ -149,6 +149,31 @@ pub mod dlss {
         resolve: Resolve::Start,
     };
 
+    /// What decides how high the scene is drawn. This and the next one are not in [`ALL`]: without them, there are no presets, and
+    /// everything else works.
+    pub const SIZES: Signature = Signature {
+        name: "RenderTargetManager::Instance (static pointer)",
+        // Where the settings for DLSS put the least height into it.
+        pattern: "4C 8B 3D ?? ?? ?? ?? 85 C9 74 ?? 83 F9 01 75 ?? 41 8B 46 04",
+        resolve: Resolve::Relative {
+            offset: 3,
+            length: 7,
+        },
+    };
+    /// `movzx eax, [rbx + applied]`, and a comparison with the height that is wanted. If they differ and the first is not 0, the
+    /// game asks for all sizes again. The benchmark has it 16 bytes later than the game.
+    pub const APPLIED_HEIGHT: Signature = Signature {
+        name: "RenderTargetManager: applied height (offset)",
+        pattern: "0F B7 83 ?? ?? 00 00 66 85 C0 74 ?? 66 3B 83 ?? ?? 00 00 75",
+        resolve: Resolve::Start,
+    };
+    /// Where the offsets of both are in that, as four bytes. The height that is wanted comes right after the one that was applied, and
+    /// then the most and the least.
+    pub const APPLIED_HEIGHT_OFFSET: u32 = 3;
+    pub const HEIGHT_OFFSET: u32 = 15;
+    /// Where they can be.
+    pub const HEIGHTS: std::ops::Range<usize> = 0x680..0x800;
+
     /// Which upscaler the graphics settings have. DLSS is number 2. The benchmark has it 4 bytes later than the game.
     pub const UPSCALER: Field = Field {
         name: "GraphicsConfig: upscaler (offset)",

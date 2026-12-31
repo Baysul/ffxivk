@@ -6,6 +6,8 @@
 
 #![cfg(windows)]
 
+mod anti_lag;
+mod apex;
 mod between;
 mod choices;
 mod context;
@@ -16,6 +18,7 @@ mod display;
 mod dlss;
 mod ending;
 mod engine;
+mod exit;
 mod immediate;
 mod interfaces;
 mod listener;
@@ -30,6 +33,7 @@ mod present;
 mod reshade;
 mod screen;
 mod sharing;
+mod stretch;
 mod submit;
 mod system;
 mod times;
@@ -130,6 +134,7 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
     let program = Searched::current()?;
     let engine = Engine::find(&program)?;
     start(engine.shader_buffer)?;
+    choices::load();
     let engine = ENGINE.get_or_init(|| engine);
     // SAFETY: the game makes its device before it starts its render thread, and before it asks for DLSS.
     unsafe {
@@ -151,8 +156,8 @@ fn start(adapter: &IDXGIAdapter) -> ffxivk_backend::Result<()> {
             Err(error) => log::write(format_args!("lists of DLLs are not all faster: {error}")),
         }
     }
+    anti_lag::install();
     overlay::upscaling::find(&program);
-    choices::load();
     // Before the first frame, everything becomes what the player chose.
     live::live().state().choose_between();
     control::choose_again();

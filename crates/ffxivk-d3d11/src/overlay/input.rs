@@ -8,7 +8,7 @@ use super::{
     panel::{self, Button, LEFT},
     upscaling,
 };
-use crate::{choices::Key, log};
+use crate::{choices::Key, exit, log};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::{
     Win32::{
@@ -42,7 +42,10 @@ pub fn listen(window: HWND) {
         SetWindowsHookExW(WH_GETMESSAGE, Some(look), None, thread)
     };
     match hooked {
-        Ok(_) => log::write("the overlay listens for its key"),
+        Ok(_) => {
+            exit::watch();
+            log::write("the overlay listens for its key");
+        }
         Err(error) => log::write(format_args!("the overlay hears nothing: {error}")),
     }
 }

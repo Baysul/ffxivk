@@ -1,16 +1,19 @@
 //! What the player chose of everything that can change while the game runs.
 //!
 //! It is in `ffxivk.settings`, next to the log, with a `name=value` in each line. The launcher writes that file before the game
-//! starts, and we write it when the player changes something in our panel. So whoever wrote last is right, and the choices are
-//! still there at the next start. Without the file, or for what it does not name, the environment variables count.
+//! starts, and we write it when the player changes something in our panel. Both only replace the lines that they change, because the
+//! launcher can stay open while the game runs. So for each line whoever wrote last is right, and the choices are still there at
+//! the next start. Without the file, or for what it does not name, the environment variables count.
 //!
 //! `ffxivk.control` is stronger while it is there, see [`control`]: whoever measures needs to know what is on.
 
-use crate::{control, log, pacing};
+use crate::{control, dlss, log, overlay::numbers, pacing};
 use std::{
     fmt, fs, io,
     path::PathBuf,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, mpsc},
+    thread,
+    time::Duration,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_END, VK_F1, VK_F4, VK_F11, VK_F24, VK_HOME, VK_INSERT, VK_NEXT, VK_PAUSE,
@@ -35,8 +38,15 @@ pub enum Corner {
     BottomLeft,
 }
 
+/// Which way to go through the values of something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    Back,
+    On,
+}
+
 /// Something with a few values that have names, in the order in which a click goes through them.
-trait Named: Copy + PartialEq + 'static {
+pub trait Named: Copy + PartialEq + 'static {
     const ALL: &'static [(Self, &'static str)];
 
     fn name(self) -> &'static str {
@@ -50,8 +60,18 @@ trait Named: Copy + PartialEq + 'static {
     }
 
     fn next(self) -> Self {
+        self.turned(Turn::On)
+    }
+
+    /// The one before or after it. The first and the last one are next to each other.
+    fn turned(self, turn: Turn) -> Self {
+        let count = Self::ALL.len();
+        let by = match turn {
+            Turn::On => 1,
+            Turn::Back => count - 1,
+        };
         let at = Self::ALL.iter().position(|(value, _)| *value == self);
-        Self::ALL[at.map_or(0, |at| (at + 1) % Self::ALL.len())].0
+        Self::ALL[at.map_or(0, |at| (at + by) % count)].0
     }
 }
 
@@ -75,6 +95,100 @@ impl Named for Corner {
 
 impl Named for bool {
     const ALL: &'static [(Self, &'static str)] = &[(true, "on"), (false, "off")];
+}
+
+/// What makes the picture of a frame out of the scene as the game draws it, in the place of DLSS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upscaler {
+    Fsr4,
+    Fsr3,
+}
+
+impl Named for Upscaler {
+    const ALL: &'static [(Self, &'static str)] = &[(Self::Fsr4, "fsr4"), (Self::Fsr3, "fsr3")];
+}
+
+impl Upscaler {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fsr4 => "FSR 4",
+            Self::Fsr3 => "FSR 3.1",
+        }
+    }
+
+    /// All of them, this one first, in the order in which a click goes through them.
+    pub fn and_others(self) -> impl Iterator<Item = Self> {
+        std::iter::successors(Some(self), |last| Some(last.next())).take(Self::ALL.len())
+    }
+}
+
+/// How large the scene is drawn before FSR makes it as large as the window. FSR 4 has another network for each of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// The game decides, and changes it while it runs if its dynamic resolution is on.
+    Auto,
+    Native,
+    Quality,
+    Balanced,
+    Performance,
+    Ultra,
+}
+
+impl Named for Preset {
+    const ALL: &'static [(Self, &'static str)] = &[
+        (Self::Auto, "auto"),
+        (Self::Native, "native"),
+        (Self::Quality, "quality"),
+        (Self::Balanced, "balanced"),
+        (Self::Performance, "performance"),
+        (Self::Ultra, "ultra"),
+    ];
+}
+
+impl Preset {
+    /// AMD's names for them, as far as there is room.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "game decides",
+            Self::Native => "native AA",
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+            Self::Ultra => "ultra perf.",
+        }
+    }
+
+    /// By how much each side of the window is longer than what is drawn. These are AMD's, too.
+    pub const fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Auto => None,
+            Self::Native => Some(1.0),
+            Self::Quality => Some(1.5),
+            Self::Balanced => Some(1.7),
+            Self::Performance => Some(2.0),
+            Self::Ultra => Some(3.0),
+        }
+    }
+}
+
+/// What makes frames in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Generator {
+    Amd,
+    Apex,
+}
+
+impl Named for Generator {
+    const ALL: &'static [(Self, &'static str)] = &[(Self::Amd, "amd"), (Self::Apex, "apex")];
+}
+
+impl Generator {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Amd => "AMD",
+            Self::Apex => "Apex",
+        }
+    }
 }
 
 /// How dark it is behind the letters, in percent.
@@ -187,8 +301,13 @@ pub struct Choices {
     pub corner: Corner,
     pub background: Background,
     pub key: Key,
-    /// Frames in between.
+    pub upscaler: Upscaler,
+    pub preset: Preset,
+    /// Frames in between, and what makes them.
     pub generation: bool,
+    pub generator: Generator,
+    /// The driver holds the game back so that it does not begin with a frame too early (AMD's Anti-Lag 2).
+    pub anti_lag: bool,
     /// Frames are held back until their time.
     pub pacing: bool,
     /// Our versions of parts of the engine.
@@ -196,23 +315,31 @@ pub struct Choices {
     pub reshade: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Kept {
     now: Choices,
-    is_unsaved: bool,
+    /// Those that we read, or wrote down last.
+    saved: Choices,
 }
 
+const USUAL: Choices = Choices {
+    size: Size::Off,
+    corner: Corner::TopLeft,
+    background: Background(60),
+    key: Key::USUAL,
+    upscaler: Upscaler::Fsr4,
+    preset: Preset::Auto,
+    generation: true,
+    generator: Generator::Amd,
+    anti_lag: false,
+    pacing: true,
+    engine: true,
+    reshade: true,
+};
+
 static KEPT: Mutex<Kept> = Mutex::new(Kept {
-    now: Choices {
-        size: Size::Off,
-        corner: Corner::TopLeft,
-        background: Background(60),
-        key: Key::USUAL,
-        generation: true,
-        pacing: true,
-        engine: true,
-        reshade: true,
-    },
-    is_unsaved: false,
+    now: USUAL,
+    saved: USUAL,
 });
 
 fn kept() -> MutexGuard<'static, Kept> {
@@ -227,33 +354,49 @@ pub fn get() -> Choices {
     kept().now
 }
 
-/// Changes something because the player wants it, and has the renderer look at it before its next frame. Somebody has to
-/// [`save`] it later: this can be the game's main thread.
+/// Changes something because the player wants it, and has the renderer look at it before its next frame. Another thread [`save`]s it
+/// right away: this is the game's main thread.
 pub fn change(change: impl FnOnce(&mut Choices)) {
     let mut kept = kept();
     let before = kept.now;
     change(&mut kept.now);
-    let is_new = kept.now != before;
-    kept.is_unsaved |= is_new;
     let now = kept.now;
     drop(kept);
-    let of_frames = |choices: Choices| (choices.generation, choices.pacing, choices.engine);
+    if now != before {
+        numbers::wake();
+    }
+    let of_frames = |choices: Choices| {
+        (
+            choices.generation,
+            choices.generator,
+            choices.pacing,
+            choices.engine,
+        )
+    };
     if of_frames(now) != of_frames(before) {
         control::choose_again();
+    }
+    let of_size = |choices: Choices| (choices.upscaler, choices.preset);
+    if of_size(now) != of_size(before) {
+        dlss::ask_again();
     }
 }
 
 impl Choices {
-    pub fn next_size(&mut self) {
-        self.size = self.size.next();
+    pub fn turn_size(&mut self, turn: Turn) {
+        self.size = self.size.turned(turn);
     }
 
-    pub fn next_corner(&mut self) {
-        self.corner = self.corner.next();
+    pub fn turn_corner(&mut self, turn: Turn) {
+        self.corner = self.corner.turned(turn);
     }
 
-    pub fn next_background(&mut self) {
-        self.background = self.background.next();
+    pub fn turn_background(&mut self, turn: Turn) {
+        self.background = self.background.turned(turn);
+    }
+
+    pub fn turn_preset(&mut self, turn: Turn) {
+        self.preset = self.preset.turned(turn);
     }
 
     pub fn size_name(self) -> &'static str {
@@ -283,7 +426,11 @@ impl Choices {
             "corner" => put(&mut self.corner, value),
             "background" => put(&mut self.background, value),
             "key" => self.key = Key::read(value).unwrap_or(self.key),
+            "upscaler" => put(&mut self.upscaler, value),
+            "preset" => put(&mut self.preset, value),
             "generation" => put(&mut self.generation, value),
+            "generator" => put(&mut self.generator, value),
+            "antilag" => put(&mut self.anti_lag, value),
             "pacing" => put(&mut self.pacing, value),
             "engine" => put(&mut self.engine, value),
             "reshade" => put(&mut self.reshade, value),
@@ -291,19 +438,42 @@ impl Choices {
         }
     }
 
-    fn text(self) -> String {
+    /// The names and values of all lines of the file.
+    fn lines(self) -> [(&'static str, String); 12] {
         [
-            ("display", self.size.name()),
-            ("corner", self.corner.name()),
-            ("background", self.background.name()),
-            ("key", &self.key.to_string()),
-            ("generation", self.generation.name()),
-            ("pacing", self.pacing.name()),
-            ("engine", self.engine.name()),
-            ("reshade", self.reshade.name()),
+            ("display", self.size.name().into()),
+            ("corner", self.corner.name().into()),
+            ("background", self.background.name().into()),
+            ("key", self.key.to_string()),
+            ("upscaler", self.upscaler.name().into()),
+            ("preset", self.preset.name().into()),
+            ("generation", self.generation.name().into()),
+            ("generator", self.generator.name().into()),
+            ("antilag", self.anti_lag.name().into()),
+            ("pacing", self.pacing.name().into()),
+            ("engine", self.engine.name().into()),
+            ("reshade", self.reshade.name().into()),
         ]
-        .map(|(name, value)| format!("{name}={value}\n"))
-        .concat()
+    }
+
+    /// Replaces the lines of a file in which these are different from `before`, or adds them.
+    fn written_into(self, file: &str, before: Self) -> String {
+        let lines = self.lines().into_iter().zip(before.lines());
+        let new: Vec<_> = lines
+            .filter_map(|(now, before)| (now != before).then_some(now))
+            .collect();
+        let is_old = |line: &&str| {
+            let name = line.trim().split_once('=').map(|(name, _)| name);
+            !new.iter().any(|(new, _)| name == Some(*new))
+        };
+        let mut text = String::new();
+        for line in file.lines().filter(is_old) {
+            text.extend([line, "\n"]);
+        }
+        for (name, value) in &new {
+            text.extend([*name, "=", value, "\n"]);
+        }
+        text
     }
 }
 
@@ -319,23 +489,48 @@ pub fn load() {
             kept.now.read(line);
         }
     }
+    kept.saved = kept.now;
 }
 
-/// Writes down what is new.
+/// Writes down what is new. When this returns, everything that was new before is in the file, also if another thread was at it.
 pub fn save() {
-    let mut kept = kept();
-    if !std::mem::take(&mut kept.is_unsaved) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Nobody waits for the disk to know what the player chose.
+    let Kept { now, saved } = *kept();
+    if now == saved {
         return;
     }
-    let text = kept.now.text();
-    drop(kept);
     let written = || -> io::Result<()> {
+        let old = match fs::read_to_string(path()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            text => text?,
+        };
         // Whoever reads it finds the old one or the new one.
         let new = path().with_extension("settings.new");
-        fs::write(&new, text)?;
+        fs::write(&new, now.written_into(&old, saved))?;
         fs::rename(new, path())
     };
-    if let Err(error) = written() {
-        log::once(format_args!("the settings are not saved: {error}"));
+    match written() {
+        Ok(()) => kept().saved = now,
+        // The next time tries again.
+        Err(error) => log::once(format_args!("the settings are not saved: {error}")),
+    }
+}
+
+/// The same before the process ends, but never waits for long: after a crash, a thread can have been stopped while it was at it.
+pub fn save_at_the_end() {
+    const LONGEST: Duration = Duration::from_millis(500);
+    // What is under way does not count as saved yet.
+    if KEPT.try_lock().is_ok_and(|kept| kept.now == kept.saved) {
+        return;
+    }
+    let (done, is_done) = mpsc::channel();
+    let started = thread::Builder::new().spawn(move || {
+        save();
+        _ = done.send(());
+    });
+    if started.is_ok() {
+        _ = is_done.recv_timeout(LONGEST);
     }
 }

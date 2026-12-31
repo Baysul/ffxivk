@@ -1,16 +1,18 @@
-//! Frames in between. AMD's library makes one from the last frame and this one, so the screen shows twice as many as the game
-//! draws.
+//! Frames in between. A library of AMD's or Apex's makes one from the last frame and this one, so the screen shows twice as many as
+//! the game draws.
 //!
-//! It needs the depth and the motion of a frame, which are there when FSR upscales it, and the finished picture with and without
+//! It needs the depth and the motion of a frame, which are there when it is upscaled, and the finished picture with and without
 //! the UI. So the scene is copied before the UI comes. If there is one last draw for all of it (see [`crate::ending`]), that is
 //! done a second time, from this copy. Whatever plugins draw comes later, and counts as UI, too.
 
 use crate::{
+    apex::{self, Apex},
     choices, ending,
     live::{POINTERS, State, live},
     log,
     objects::address,
     screen,
+    stretch::stretch,
     tones::Picture,
     upscale::{self, Frame, resource},
 };
@@ -21,7 +23,6 @@ use ffxivk_cmd_ir::{
     context::{Bound, Draw},
     state::Stage,
 };
-use ffxivk_gpu::gpu::LAYOUT;
 use ffxivk_upscale::{
     ffx::{self, Coords, generation_flags},
     fsr::Library,
@@ -49,10 +50,20 @@ pub fn turn(on: bool) {
     IS_ON.store(on, Ordering::Relaxed);
 }
 
-pub struct Between {
+/// AMD's library, and which of its versions to use.
+struct Amd {
     library: &'static Library,
     version: u64,
+}
+
+pub struct Between {
+    amd: Option<Amd>,
+    apex: Option<Apex>,
     maker: Option<Maker>,
+    /// What the last one was to be made by.
+    tried: choices::Generator,
+    /// Those of Apex's that nobody needs now. They must not go away.
+    kept: Vec<Maker>,
     step: Step,
     /// Whether the window can show two images for each frame.
     pub has_window: bool,
@@ -75,8 +86,29 @@ enum Step {
     Picture(Arc<Texture>),
 }
 
+enum By {
+    Amd(Generator<'static>),
+    Apex(Box<apex::Maker>),
+}
+
+impl By {
+    const fn name(&self) -> choices::Generator {
+        match self {
+            Self::Amd(_) => choices::Generator::Amd,
+            Self::Apex(_) => choices::Generator::Apex,
+        }
+    }
+
+    const fn forget(&mut self) {
+        match self {
+            Self::Amd(generator) => generator.forget(),
+            Self::Apex(maker) => maker.forget(),
+        }
+    }
+}
+
 struct Maker {
-    generator: Generator<'static>,
+    by: By,
     size: [u32; 2],
     flags: u32,
     scene: Picture,
@@ -84,20 +116,8 @@ struct Maker {
     between: Picture,
 }
 
-impl Between {
-    /// Whether somebody wants the library to be loaded, and wants frames even if the screen has no time for them.
-    pub fn is_wanted() -> (bool, bool) {
-        let wanted = std::env::var_os("FFXIVK_FRAME_GENERATION").unwrap_or_default();
-        let is_always = wanted == "always";
-        (wanted == "on" || is_always, is_always)
-    }
-
-    /// Loads the library if `FFXIVK_FRAME_GENERATION` is `on`, or `always`, for frames that the screen has no time for.
-    pub fn load() -> Result<Self> {
-        let (is_wanted, is_always) = Self::is_wanted();
-        if !is_wanted {
-            return Err("FFXIVK_FRAME_GENERATION is not on".into());
-        }
+impl Amd {
+    fn load() -> Result<Self> {
         // SAFETY: this is the name of AMD's library, and the device stays until the process ends.
         let (library, versions) = unsafe {
             let library = Library::load(OsStr::new(LIBRARY));
@@ -115,7 +135,51 @@ impl Between {
             version: version.id,
             // It stays until the process ends, too.
             library: Box::leak(Box::new(library)),
+        })
+    }
+
+    fn generator(&self, size: [u32; 2], flags: u32) -> Result<Generator<'static>> {
+        let whole = upscale::dimensions(size);
+        let options = Options {
+            version: self.version,
+            flags,
+            render: whole,
+            display: whole,
+            format: ffx::format::R8G8B8A8_UNORM,
+        };
+        // SAFETY: the device stays until the process ends, and has what the library needs if FSR runs.
+        let generator = unsafe { self.library.generator(upscale::device(), &options) }?;
+        log::write(format_args!("frames in between for {size:?}: AMD"));
+        Ok(generator)
+    }
+}
+
+impl Between {
+    /// Whether somebody wants the library to be loaded, and wants frames even if the screen has no time for them.
+    pub fn is_wanted() -> (bool, bool) {
+        let wanted = std::env::var_os("FFXIVK_FRAME_GENERATION").unwrap_or_default();
+        let is_always = wanted == "always";
+        (wanted == "on" || is_always, is_always)
+    }
+
+    /// Loads the libraries if `FFXIVK_FRAME_GENERATION` is `on`, or `always`, for frames that the screen has no time for.
+    pub fn load() -> Result<Self> {
+        let (is_wanted, is_always) = Self::is_wanted();
+        if !is_wanted {
+            return Err("FFXIVK_FRAME_GENERATION is not on".into());
+        }
+        let amd = Amd::load();
+        let amd = amd.inspect_err(|error| log::write(format_args!("no frames from AMD: {error}")));
+        let (amd, apex) = (amd.ok(), Apex::find());
+        if amd.is_none() && apex.is_none() {
+            return Err("there is no library for them".into());
+        }
+        Ok(Self {
+            amd,
+            apex,
             maker: None,
+            tried: choices::Generator::Amd,
+            kept: Vec::new(),
             step: Step::Nothing,
             has_window: false,
             last: None,
@@ -123,6 +187,24 @@ impl Between {
             is_always,
             is_worth_it: false,
         })
+    }
+
+    /// Whether these can be made.
+    pub fn has(&self, generator: choices::Generator) -> bool {
+        match generator {
+            choices::Generator::Amd => self.amd.is_some(),
+            choices::Generator::Apex => self.apex.as_ref().is_some_and(Apex::works),
+        }
+    }
+
+    /// The one that the player chose, or the other one if that does not work.
+    fn chosen(&self) -> choices::Generator {
+        let wanted = choices::get().generator;
+        let other = match wanted {
+            choices::Generator::Amd => choices::Generator::Apex,
+            choices::Generator::Apex => choices::Generator::Amd,
+        };
+        if self.has(wanted) { wanted } else { other }
     }
 
     /// Whether the screen has time for twice as many frames.
@@ -163,7 +245,7 @@ impl Between {
         if !self.has_time() {
             // Later ones do not go with the last one that had this.
             if let Some(maker) = &mut self.maker {
-                maker.generator.forget();
+                maker.by.forget();
             }
             return Ok(());
         }
@@ -181,13 +263,33 @@ impl Between {
         if std::env::var_os("FFXIVK_FSR_CHECKS").is_some() {
             flags |= generation_flags::DEBUG_CHECKING;
         }
-        let fits = |maker: &Maker| (maker.size, maker.flags) == (size, flags);
-        if !self.maker.as_ref().is_some_and(fits) {
+        let chosen = self.chosen();
+        // Also if there is one already: whoever fails from here on is this one.
+        self.tried = chosen;
+        let is_it =
+            |maker: &Maker| (maker.by.name(), maker.size, maker.flags) == (chosen, size, flags);
+        if !self.maker.as_ref().is_some_and(is_it) {
             self.stop();
-            self.maker = Some(self.start(size, flags)?);
+            let mut kept = self.kept.iter();
+            let kept = kept.position(is_it).map(|at| self.kept.swap_remove(at));
+            self.maker = Some(match kept {
+                Some(mut maker) => {
+                    maker.by.forget();
+                    maker
+                }
+                None => self.start(state, chosen, size, flags)?,
+            });
         }
         let Some(maker) = &mut self.maker else {
             return Ok(());
+        };
+        let generator = match &mut maker.by {
+            By::Amd(generator) => generator,
+            By::Apex(maker) => {
+                maker.prepare(state, frame, kind)?;
+                self.step = Step::Prepared;
+                return Ok(());
+            }
         };
         let whole = upscale::dimensions(size);
         let drawn = upscale::dimensions(frame.size);
@@ -211,29 +313,33 @@ impl Between {
         // SAFETY: the textures stay until the GPU is done, and the state sees to it that nothing else uses them then.
         unsafe {
             state.insert([&frame.depth, &frame.motion, &without_ui], |commands| {
-                maker.generator.prepare(commands, &scene, picture)
+                generator.prepare(commands, &scene, picture)
             })?;
         }
         self.step = Step::Prepared;
         Ok(())
     }
 
-    fn start(&self, size: [u32; 2], flags: u32) -> Result<Maker> {
-        let whole = upscale::dimensions(size);
-        let options = Options {
-            version: self.version,
-            flags,
-            render: whole,
-            display: whole,
-            format: ffx::format::R8G8B8A8_UNORM,
-        };
+    fn start(
+        &mut self,
+        state: &mut State,
+        chosen: choices::Generator,
+        size: [u32; 2],
+        flags: u32,
+    ) -> Result<Maker> {
         let picture = || Picture::of(size, DXGI_FORMAT_R8G8B8A8_UNORM);
         let (scene, without_ui, between) = (picture()?, picture()?, picture()?);
-        // SAFETY: the device stays until the process ends, and has what the library needs if FSR runs.
-        let generator = unsafe { self.library.generator(upscale::device(), &options) }?;
-        log::write(format_args!("frames in between for {size:?}"));
+        let by = match (chosen, &self.amd, &mut self.apex) {
+            (choices::Generator::Amd, Some(amd), _) => By::Amd(amd.generator(size, flags)?),
+            (choices::Generator::Apex, _, Some(apex)) => By::Apex(Box::new(apex.maker(
+                state,
+                size,
+                [&without_ui, &between],
+            )?)),
+            _ => return Err("this library is not there".into()),
+        };
         Ok(Maker {
-            generator,
+            by,
             size,
             flags,
             scene,
@@ -244,8 +350,10 @@ impl Between {
 
     /// The GPU can still be working on the last frames.
     fn stop(&mut self) {
-        if let Some(maker) = self.maker.take() {
-            live().device.discard_later(maker);
+        match self.maker.take() {
+            Some(maker) if matches!(maker.by, By::Apex(_)) => self.kept.push(maker),
+            Some(maker) => live().device.discard_later(maker),
+            None => {}
         }
     }
 
@@ -256,7 +364,7 @@ impl Between {
             Step::Nothing
         ) && let Some(maker) = &mut self.maker
         {
-            maker.generator.forget();
+            maker.by.forget();
         }
     }
 
@@ -282,7 +390,8 @@ impl Between {
         // nothing else uses them then.
         unsafe {
             state.insert([scene, &copy], |commands| {
-                copy_picture(commands, scene.image(), copy.image(), maker.size);
+                let images = [scene.image(), copy.image()];
+                stretch(commands, images, [maker.size; 2], vk::Filter::NEAREST);
                 Ok(())
             })?;
         }
@@ -320,64 +429,32 @@ impl Between {
                 log::once("a frame has no picture without its UI, so there is none in between");
             }
             // The next one would go with the one before this one.
-            maker.generator.forget();
+            maker.by.forget();
             return Ok(None);
         }
         let whole = upscale::dimensions(maker.size);
         let (without_ui, between) = (maker.without_ui.texture()?, maker.between.texture()?);
-        let input = resource(finished, ffx::usage::READ_ONLY, whole)?;
-        let output = resource(&between, ffx::usage::UNORDERED_ACCESS, whole)?;
-        let mut is_there = false;
-        // SAFETY: as in `prepare`.
-        unsafe {
-            state.insert([finished, &without_ui, &between], |commands| {
-                is_there = maker.generator.generate(commands, input, output)?;
-                Ok(())
-            })?;
-        }
+        let is_there = match &mut maker.by {
+            By::Amd(generator) => {
+                let input = resource(finished, ffx::usage::READ_ONLY, whole)?;
+                let output = resource(&between, ffx::usage::UNORDERED_ACCESS, whole)?;
+                let mut is_there = false;
+                // SAFETY: as in `prepare`.
+                unsafe {
+                    state.insert([finished, &without_ui, &between], |commands| {
+                        is_there = generator.generate(commands, input, output)?;
+                        Ok(())
+                    })?;
+                }
+                is_there
+            }
+            By::Apex(by) => by.generate(state, maker.size, finished, [&without_ui, &between])?,
+        };
         if is_there {
             log::once("there are frames in between");
         }
         Ok(is_there.then_some(between))
     }
-}
-
-/// Copies a picture to one whose channels can be in another order.
-///
-/// # Safety
-/// The command buffer is recording, outside of rendering. Both images have this size, and nothing else uses them.
-unsafe fn copy_picture(
-    commands: vk::CommandBuffer,
-    from: vk::Image,
-    to: vk::Image,
-    [width, height]: [u32; 2],
-) {
-    let layers = vk::ImageSubresourceLayers {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
-        mip_level: 0,
-        base_array_layer: 0,
-        layer_count: 1,
-    };
-    let end = vk::Offset3D {
-        x: width as i32,
-        y: height as i32,
-        z: 1,
-    };
-    let corners = [vk::Offset3D::default(), end];
-    let region = [vk::ImageBlit2::default()
-        .src_subresource(layers)
-        .src_offsets(corners)
-        .dst_subresource(layers)
-        .dst_offsets(corners)];
-    let info = vk::BlitImageInfo2::default()
-        .src_image(from)
-        .src_image_layout(LAYOUT)
-        .dst_image(to)
-        .dst_image_layout(LAYOUT)
-        .regions(&region)
-        .filter(vk::Filter::NEAREST);
-    // SAFETY: the caller guarantees it.
-    unsafe { live().device.gpu.device().cmd_blit_image2(commands, &info) };
 }
 
 /// Draws the same from a picture of ours to another one.
@@ -420,8 +497,21 @@ impl State {
                 done
             }
             Err(error) => {
-                log::write(format_args!("no more frames in between: {error}"));
+                // The player can have chosen the other one since then.
+                let is_apex = between.tried == choices::Generator::Apex;
                 between.stop();
+                between.step = Step::Nothing;
+                if let Some(apex) = between.apex.as_mut().filter(|_| is_apex) {
+                    apex.fail();
+                }
+                if is_apex && between.amd.is_some() {
+                    log::write(format_args!("AMD makes the frames in between: {error}"));
+                    self.between = Some(between);
+                } else {
+                    log::write(format_args!("no more frames in between: {error}"));
+                    // Apex's library can still know its pictures.
+                    std::mem::forget(between.kept);
+                }
                 T::default()
             }
         }
@@ -442,7 +532,14 @@ impl State {
         }
     }
 
-    /// FSR just upscaled this frame.
+    /// What can make frames in between, AMD's library and then Apex's.
+    pub fn generators(&self) -> [bool; 2] {
+        let between = self.between.as_ref().or(self.parked.as_ref());
+        let all = [choices::Generator::Amd, choices::Generator::Apex];
+        all.map(|generator| between.is_some_and(|between| between.has(generator)))
+    }
+
+    /// This frame was just upscaled.
     pub fn prepare_between(&mut self, frame: &Frame, kind: Kind) {
         self.with_between(|between, state| between.prepare(state, frame, kind));
     }

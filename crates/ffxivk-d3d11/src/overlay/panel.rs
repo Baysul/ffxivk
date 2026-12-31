@@ -3,10 +3,15 @@
 //! The game's main thread tells it about the mouse and the keyboard, and the render thread draws it.
 
 use super::{
-    look::{Panel, Row, State},
+    look::{Panel, Row, State, back_of},
     upscaling,
 };
-use crate::choices::{self, Key};
+use crate::{
+    anti_lag,
+    choices::{self, Choices, Generator, Key, Turn, Upscaler},
+    dlss,
+    upscale::Upscalers,
+};
 use epaint::{Rect, emath::pos2};
 use std::sync::{
     Mutex, MutexGuard, PoisonError,
@@ -16,8 +21,8 @@ use std::sync::{
 /// What decides which switches do something. The render thread knows.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Facts {
-    /// There can be frames in between.
-    pub has_generation: bool,
+    /// What can make frames in between, in the order of [`GENERATORS`].
+    pub generators: [bool; 2],
     /// They should be there, so if they are not, they do not work.
     pub wants_generation: bool,
     pub has_reshade: bool,
@@ -27,8 +32,10 @@ pub struct Facts {
     pub waits_for_screen: bool,
 }
 
+const GENERATORS: [Generator; 2] = [Generator::Amd, Generator::Apex];
+
 /// Why a switch does nothing. Libraries are only loaded at the start, and the launcher says which.
-pub const NOT_LOADED: State = State::Cannot("off in the launcher");
+pub const NOT_LOADED: State = State::Cannot("off in launcher");
 pub const BROKEN: State = State::Cannot("does not work");
 const LIMITED: State = State::Cannot("frame limit is on");
 
@@ -50,7 +57,7 @@ struct Shared {
     /// Those that were pressed somewhere else, for example to turn the camera. As long as there are any, the mouse is the game's.
     theirs: Button,
     /// The line that the left button was pressed on.
-    pressed: Option<Row>,
+    pressed: Option<(Row, Turn)>,
     /// The next key is the new one for the panel.
     awaits_key: bool,
     keys: Keys,
@@ -77,7 +84,7 @@ impl Keys {
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     facts: Facts {
-        has_generation: false,
+        generators: [false; 2],
         wants_generation: false,
         has_reshade: false,
         wants_reshade: false,
@@ -105,18 +112,59 @@ pub fn is_open() -> bool {
     IS_OPEN.load(Ordering::Relaxed)
 }
 
+impl Facts {
+    /// What makes frames in between if there should be any.
+    fn generator(&self, choices: Choices) -> Option<Generator> {
+        let has = |generator: &Generator| self.all().any(|one| one == *generator);
+        Some(choices.generator)
+            .filter(has)
+            .or_else(|| self.all().next())
+    }
+
+    fn all(&self) -> impl Iterator<Item = Generator> {
+        let all = GENERATORS.into_iter().zip(self.generators);
+        all.filter_map(|(generator, is_there)| is_there.then_some(generator))
+    }
+
+    /// Goes to the one before or after this one. Between the last and the first one is none.
+    fn turn_generator(&self, choices: &mut Choices, turn: Turn) {
+        let all: Vec<_> = self.all().collect();
+        let now = self.generator(*choices).filter(|_| choices.generation);
+        let next = upscaling::beside(&all, now, turn);
+        choices.generation = next.is_some();
+        // The one that was on last comes back in the launcher.
+        choices.generator = next.unwrap_or(choices.generator);
+    }
+}
+
 fn switches(facts: Facts) -> Vec<(Row, State)> {
     let missing = |is_wanted| if is_wanted { BROKEN } else { NOT_LOADED };
     let choices = choices::get();
-    let fsr = upscaling::state();
-    let generation = if fsr != State::Switch(true) {
-        State::Cannot("needs FSR 4")
-    } else if !facts.has_generation {
-        missing(facts.wants_generation)
-    } else if facts.waits_for_screen {
-        LIMITED
+    let at_work = upscaling::at_work();
+    // Both have arrows when they are off too, because a step back from there goes to the last one.
+    let upscaler = match upscaling::state() {
+        State::Switch(_) => State::Choice(at_work.map_or("off", Upscaler::label)),
+        cannot => cannot,
+    };
+    let preset = match at_work {
+        None => State::Cannot("needs FSR"),
+        Some(_) if !dlss::upscalers().is_some_and(Upscalers::has_presets) => {
+            State::Cannot("not available")
+        }
+        Some(_) => State::Choice(choices.preset.label()),
+    };
+    let generator = facts.generator(choices);
+    let generation = match generator {
+        _ if at_work.is_none() => State::Cannot("needs upscaling"),
+        None => missing(facts.wants_generation),
+        Some(_) if facts.waits_for_screen => LIMITED,
+        Some(generator) if choices.generation => State::Choice(generator.label()),
+        Some(_) => State::Choice("off"),
+    };
+    let anti_lag = if anti_lag::is_there() {
+        State::Switch(choices.anti_lag)
     } else {
-        State::Switch(choices.generation)
+        State::Cannot("not available")
     };
     let pacing = if facts.waits_for_screen {
         LIMITED
@@ -129,8 +177,10 @@ fn switches(facts: Facts) -> Vec<(Row, State)> {
         missing(facts.wants_reshade)
     };
     vec![
-        (Row::Fsr, fsr),
+        (Row::Upscaler, upscaler),
+        (Row::Preset, preset),
         (Row::Generation, generation),
+        (Row::AntiLag, anti_lag),
         (Row::Pacing, pacing),
         (Row::Engine, State::Switch(choices.engine)),
         (Row::Reshade, reshade),
@@ -174,11 +224,14 @@ impl Shared {
         pointer.is_some_and(|pointer| self.areas.iter().any(|area| area.contains(pointer)))
     }
 
-    fn marked(&self) -> Option<Row> {
+    /// The line under the pointer, and which way a click goes there: back on the arrow to the left of a choice, and on everywhere
+    /// else.
+    fn marked(&self) -> Option<(Row, Turn)> {
         let pointer = self.pointer.map(|[x, y]| pos2(x, y))?;
         let mut rows = self.rows.iter();
-        rows.find(|(place, _)| place.contains(pointer))
-            .map(|(_, row)| *row)
+        let (place, row) = rows.find(|(place, _)| place.contains(pointer))?;
+        let is_back = back_of(*place).contains(pointer);
+        Some((*row, if is_back { Turn::Back } else { Turn::On }))
     }
 
     /// Notes where the pointer is, as a part of the window.
@@ -194,22 +247,27 @@ impl Shared {
     }
 }
 
-/// Does what a line of the panel is for. Nothing may be locked, see [`upscaling::change`].
-fn click(row: Row, facts: Facts) {
+/// Does what a line of the panel is for. Nothing may be locked, see [`upscaling::turn`].
+fn click(row: Row, turn: Turn, facts: Facts) {
     let state = switches(facts);
     let state = state.iter().find(|(known, _)| *known == row);
     if matches!(state, Some((_, State::Cannot(_)))) {
         return;
     }
+    // Only a choice has an arrow to go back.
+    let has_arrows = matches!(state, Some((_, State::Choice(_))) | None);
+    let turn = if has_arrows { turn } else { Turn::On };
     match row {
-        Row::Fsr => upscaling::change(),
-        Row::Generation => choices::change(|choices| choices.generation ^= true),
+        Row::Upscaler => upscaling::turn(turn),
+        Row::Preset => choices::change(|choices| choices.turn_preset(turn)),
+        Row::Generation => choices::change(|choices| facts.turn_generator(choices, turn)),
+        Row::AntiLag => choices::change(|choices| choices.anti_lag ^= true),
         Row::Pacing => choices::change(|choices| choices.pacing ^= true),
         Row::Engine => choices::change(|choices| choices.engine ^= true),
         Row::Reshade => choices::change(|choices| choices.reshade ^= true),
-        Row::Size => choices::change(choices::Choices::next_size),
-        Row::Corner => choices::change(choices::Choices::next_corner),
-        Row::Background => choices::change(choices::Choices::next_background),
+        Row::Size => choices::change(|choices| choices.turn_size(turn)),
+        Row::Corner => choices::change(|choices| choices.turn_corner(turn)),
+        Row::Background => choices::change(|choices| choices.turn_background(turn)),
         Row::Key => shared().awaits_key = true,
     }
 }
@@ -262,8 +320,8 @@ pub fn released(place: [f32; 2], button: Button) -> bool {
         let row = row.filter(|row| is_open() && shared.marked() == Some(*row));
         let facts = shared.facts;
         drop(shared);
-        if let Some(row) = row {
-            click(row, facts);
+        if let Some((row, turn)) = row {
+            click(row, turn, facts);
         }
     }
     is_ours

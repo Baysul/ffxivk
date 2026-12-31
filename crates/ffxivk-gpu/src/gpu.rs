@@ -1,7 +1,7 @@
 //! The device, with exactly the features that this project builds on. There is no fallback for a driver without them.
 
 use crate::descriptor_heap;
-use ash::{Device, Entry, Instance, TaggedStructure as _, ext, khr, vk};
+use ash::{Device, Entry, Instance, TaggedStructure as _, amd, ext, khr, vk};
 use std::{
     error::Error,
     ffi::CStr,
@@ -26,11 +26,12 @@ const EXTENSIONS: [&CStr; 10] = [
 ];
 
 /// What AMD's upscalers use where the GPU has it, what says how much memory is left, and what opens textures of other processes.
-const OPTIONAL: [&CStr; 4] = [
+const OPTIONAL: [&CStr; 5] = [
     c"VK_KHR_compute_shader_derivatives",
     khr::cooperative_matrix::NAME,
     ext::memory_budget::NAME,
     khr::external_memory_win32::NAME,
+    amd::anti_lag::NAME,
 ];
 
 /// What says when a frame was really on the screen, and what that needs.
@@ -85,12 +86,14 @@ pub struct Gpu {
     /// Nanoseconds.
     timestamp_period: f32,
     has_derivatives: bool,
+    has_small_numbers: bool,
     has_budget: bool,
     has_present_timing: bool,
     can_adopt: bool,
     slot: Option<String>,
     depth_bias: ext::depth_bias_control::Device,
     maintenance5: khr::maintenance5::Device,
+    anti_lag: Option<amd::anti_lag::Device>,
     /// Vulkan lets one thread at a time use it.
     queue: Mutex<vk::Queue>,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -226,6 +229,11 @@ impl Gpu {
         self.has_derivatives
     }
 
+    /// Whether shaders can compute with floats of 16 bits and have such numbers in buffers, and can say how many of them run together.
+    pub fn has_small_numbers(&self) -> bool {
+        self.has_small_numbers
+    }
+
     /// Whether windows can say when a frame was on the screen (`VK_EXT_present_timing`). Not every window can.
     pub fn has_present_timing(&self) -> bool {
         self.has_present_timing
@@ -252,6 +260,11 @@ impl Gpu {
 
     pub fn maintenance5(&self) -> &khr::maintenance5::Device {
         &self.maintenance5
+    }
+
+    /// `VK_AMD_anti_lag`, if the driver has it.
+    pub fn anti_lag(&self) -> Option<&amd::anti_lag::Device> {
+        self.anti_lag.as_ref()
     }
 
     /// There is no fallback to another device than the one that is asked for.
@@ -296,7 +309,13 @@ impl Gpu {
             if let Some(name) = names.iter().find(|name| !has(name)) {
                 return Err(format!("{name:?} is not supported").into());
             }
-            let [has_derivatives, has_matrices, has_budget, can_adopt] = OPTIONAL.map(has);
+            let [
+                has_derivatives,
+                has_matrices,
+                has_budget,
+                can_adopt,
+                has_anti_lag,
+            ] = OPTIONAL.map(has);
             names.extend(OPTIONAL.into_iter().filter(|name| has(name)));
             let mut has_present_timing = can_ask_surfaces && TIMING.iter().all(|name| has(name));
             if has_present_timing {
@@ -335,6 +354,7 @@ impl Gpu {
             // The extension of all makers kept the structure of the one that was NVIDIA's.
             let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
             let mut matrices = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            let mut anti_lag = vk::PhysicalDeviceAntiLagFeaturesAMD::default();
             let mut ids = vk::PhysicalDevicePresentId2FeaturesKHR::default();
             let mut timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -346,6 +366,9 @@ impl Gpu {
             }
             if has_matrices {
                 features = features.push(&mut matrices);
+            }
+            if has_anti_lag {
+                features = features.push(&mut anti_lag);
             }
             if has_present_timing {
                 features = features.push(&mut ids).push(&mut timing);
@@ -371,6 +394,9 @@ impl Gpu {
                 // `push` panics when the structure has a chain of its own.
                 .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
+            let has_small_numbers = v12.shader_float16 != 0
+                && v11.storage_buffer16_bit_access != 0
+                && v13.subgroup_size_control != 0;
             has_present_timing &= ids.present_id2 != 0 && timing.present_timing != 0;
             let has_derivatives =
                 has_derivatives && derivatives.compute_derivative_group_quads != 0;
@@ -393,12 +419,15 @@ impl Gpu {
                 storage_alignment,
                 timestamp_period,
                 has_derivatives,
+                has_small_numbers,
                 has_budget,
                 has_present_timing,
                 can_adopt,
                 slot: has(ext::pci_bus_info::NAME).then(|| slot(&instance, physical)),
                 depth_bias: ext::depth_bias_control::Device::load(&instance, &device),
                 maintenance5: khr::maintenance5::Device::load(&instance, &device),
+                anti_lag: (has_anti_lag && anti_lag.anti_lag != 0)
+                    .then(|| amd::anti_lag::Device::load(&instance, &device)),
                 queue: Mutex::new(device.get_device_queue(QUEUE_FAMILY, 0)),
                 memory: instance.get_physical_device_memory_properties(physical),
                 once: Mutex::new(Once {

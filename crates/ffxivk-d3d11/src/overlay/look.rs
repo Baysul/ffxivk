@@ -69,8 +69,10 @@ struct Tint {
 /// A line of the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
-    Fsr,
+    Upscaler,
+    Preset,
     Generation,
+    AntiLag,
     Pacing,
     Engine,
     Reshade,
@@ -84,8 +86,10 @@ pub enum Row {
 impl Row {
     const fn label(self) -> &'static str {
         match self {
-            Self::Fsr => "FSR 4",
+            Self::Upscaler => "Upscaler",
+            Self::Preset => "Preset",
             Self::Generation => "Frame generation",
+            Self::AntiLag => "Anti-Lag",
             Self::Pacing => "Even frames",
             Self::Engine => "Faster engine",
             Self::Reshade => "ReShade",
@@ -333,6 +337,19 @@ impl Painter {
 
 /// Of the panel's lines.
 const ROW: f32 = 27.0;
+/// Where the two arrows of a choice stand, from the left end of its line. They stay there, whatever is between them.
+/// There is room for twelve letters, and for the longest label before them.
+const ARROWS: [f32; 2] = [WIDTH - PADDING - 128.0, WIDTH - PADDING - 4.0];
+/// Each of them can be clicked this far to its sides.
+const REACH: f32 = 13.0;
+
+/// The part of a line that goes back, from the arrow's left to the middle of the choice.
+pub fn back_of(line: Rect) -> Rect {
+    let scale = line.width() / WIDTH;
+    let from = line.min.x + (ARROWS[0] - REACH) * scale;
+    let to = line.min.x + (ARROWS[0] + ARROWS[1]) / 2.0 * scale;
+    Rect::from_min_max(pos2(from, line.min.y), pos2(to, line.max.y))
+}
 const RULE: f32 = 11.0;
 const HINT_ROW: f32 = 18.0;
 
@@ -667,14 +684,37 @@ impl Canvas<'_> {
         let left = pos2(corner.x + PADDING, foot);
         self.text(left, Side::Left, usual(14.0, color), row.label());
         let (text, color) = match state {
-            State::Switch(true) => ("on".into(), ON),
-            State::Switch(false) => ("off".into(), OFF),
-            State::Cannot(why) => (why.into(), CANNOT),
-            State::Choice(name) => (format!("‹ {name} ›"), WHITE),
+            State::Switch(true) => ("on", ON),
+            State::Switch(false) => ("off", OFF),
+            State::Cannot(why) => (why, CANNOT),
+            State::Choice(name) => {
+                self.choice(place, foot, name, pointer);
+                return (place, row);
+            }
         };
         let right = pos2(place.max.x - PADDING, foot);
-        self.text(right, Side::Right, usual(14.0, color), &text);
+        self.text(right, Side::Right, usual(14.0, color), text);
         (place, row)
+    }
+
+    /// A name between two arrows. The one that a click would use is brighter.
+    fn choice(&mut self, line: Rect, foot: f32, name: &str, pointer: Option<Pos2>) {
+        let pointer = pointer.filter(|pointer| line.contains(*pointer));
+        let is_back = pointer.map(|pointer| back_of(line).contains(pointer));
+        let [left, right] = ARROWS.map(|at| line.min.x + at);
+        for (at, arrow, is_marked) in [
+            (left, "‹", is_back == Some(true)),
+            (right, "›", is_back == Some(false)),
+        ] {
+            let color = if is_marked { WHITE } else { HINT };
+            let style = bold(if is_marked { 18.0 } else { 14.0 }, color);
+            let width = self.width(style, arrow);
+            self.text(pos2(at - width / 2.0, foot), Side::Left, style, arrow);
+        }
+        let style = usual(14.0, WHITE);
+        let width = self.width(style, name);
+        let middle = f32::midpoint(left, right);
+        self.text(pos2(middle - width / 2.0, foot), Side::Left, style, name);
     }
 
     /// An arrow whose tip is there.
