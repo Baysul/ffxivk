@@ -51,6 +51,13 @@ impl Use {
         1 << self as u8
     }
 
+    const fn is_read_by_shaders(self) -> bool {
+        matches!(
+            self,
+            Self::ReadByGeometry | Self::ReadByPixels | Self::ReadByCompute
+        )
+    }
+
     fn stages(self) -> vk::PipelineStageFlags2 {
         use vk::PipelineStageFlags2 as Stages;
         match self {
@@ -112,10 +119,24 @@ impl Uses {
 struct Set(u16);
 
 impl Set {
+    /// Everything that writes, except for draws to targets.
+    const WRITTEN_ELSEWHERE: Self = Self(Use::WrittenByCompute.bit() | Use::CopyTarget.bit());
+    const WRITTEN: Self = Self(Use::Color.bit() | Use::Depth.bit() | Self::WRITTEN_ELSEWHERE.0);
+
+    const fn add(&mut self, one: Use) {
+        self.0 |= one.bit();
+    }
+
+    const fn has(self, one: Use) -> bool {
+        self.0 & one.bit() != 0
+    }
+
+    const fn has_any(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
     fn uses(self) -> impl Iterator<Item = Use> {
-        Use::ALL
-            .into_iter()
-            .filter(move |one| self.0 & one.bit() != 0)
+        Use::ALL.into_iter().filter(move |one| self.has(*one))
     }
 }
 
@@ -124,11 +145,39 @@ impl Set {
 pub struct Barrier {
     before: Set,
     after: Set,
+    /// Those of `after` that need what was written before. The others only write over what was read, and waiting is enough for
+    /// that.
+    needs: Set,
 }
 
 impl Barrier {
     pub const fn is_empty(&self) -> bool {
         self.after.0 == 0
+    }
+
+    const fn add(&mut self, before: Use, after: Use) {
+        self.before.add(before);
+        self.after.add(after);
+        if before.writes() {
+            self.needs.add(after);
+        }
+    }
+
+    /// Whether a use can see everything that was written before. RADV flushes the caches of targets, or all of the L2 cache, for
+    /// a use that writes, even if it only waits for reads. So such a use only sees what was written if those caches are
+    /// flushed anyway. Then it is free, and can save a later barrier.
+    const fn shows(&self, after: Use) -> bool {
+        self.needs.has(after)
+            || match after {
+                Use::Color => self.before.has(Use::Color) || self.before.has(Use::CopyTarget),
+                Use::Depth => self.before.has(Use::Depth) || self.before.has(Use::CopyTarget),
+                _ => self.before.has_any(Set::WRITTEN),
+            }
+    }
+
+    /// Whether the second use can follow the first one, if both are part of the barrier.
+    const fn covers(&self, before: Use, after: Use) -> bool {
+        !before.writes() || self.shows(after)
     }
 
     pub fn memory(&self) -> vk::MemoryBarrier2<'static> {
@@ -140,9 +189,18 @@ impl Barrier {
                 barrier.src_access_mask |= one.access();
             }
         }
+        // Shaders only read targets as textures. To say so keeps constants and descriptors in the scalar cache.
+        let only_targets = !self.before.has_any(Set::WRITTEN_ELSEWHERE);
         for one in self.after.uses() {
             barrier.dst_stage_mask |= one.stages();
-            barrier.dst_access_mask |= one.access();
+            if !self.shows(one) {
+                continue;
+            }
+            barrier.dst_access_mask |= if only_targets && one.is_read_by_shaders() {
+                vk::AccessFlags2::SHADER_SAMPLED_READ
+            } else {
+                one.access()
+            };
         }
         barrier
     }
@@ -193,8 +251,7 @@ impl Tracker {
                 return Err(Conflict);
             }
             if self.barriers[before as usize][now as usize] <= last {
-                barrier.before.0 |= before.bit();
-                barrier.after.0 |= now.bit();
+                barrier.add(before, now);
             }
         }
         if now.writes() {
@@ -218,8 +275,7 @@ impl Tracker {
             }
             // What the current step does with the other part hides when that use was before it.
             if last == self.step || self.barriers[before as usize][now as usize] <= last {
-                barrier.before.0 |= before.bit();
-                barrier.after.0 |= now.bit();
+                barrier.add(before, now);
             }
         }
         if now.writes() {
@@ -238,7 +294,9 @@ impl Tracker {
     pub fn next(&mut self, barrier: &Barrier) {
         for before in barrier.before.uses() {
             for after in barrier.after.uses() {
-                self.barriers[before as usize][after as usize] = self.step;
+                if barrier.covers(before, after) {
+                    self.barriers[before as usize][after as usize] = self.step;
+                }
             }
         }
         self.step += 1;
