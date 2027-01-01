@@ -146,7 +146,9 @@ impl Apex {
         unsafe {
             state.insert([&textures[0]], |commands| {
                 // From here on, the library has something to clean up.
-                exit::without_cleaning();
+                if !exit::without_cleaning() {
+                    return Err("the game would end with an error after it".into());
+                }
                 generator = Some(library.generator(commands, size, &pictures)?);
                 Ok(())
             })?;

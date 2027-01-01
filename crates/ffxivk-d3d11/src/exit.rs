@@ -5,7 +5,7 @@ use ffxivk_core::program::replace_import;
 use std::{
     ptr,
     sync::{
-        Once,
+        OnceLock,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
@@ -37,10 +37,10 @@ unsafe extern "system" fn end(code: u32) {
     std::process::exit(code.cast_signed());
 }
 
-/// Has the player's last choices saved before the game ends its process.
-pub fn watch() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
+/// Has the player's last choices saved before the game ends its process. Returns whether that works.
+pub fn watch() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
         // SAFETY: the program of the process stays, and ours takes what `ExitProcess` does.
         let replaced = unsafe {
             GetModuleHandleW(None)
@@ -50,10 +50,11 @@ pub fn watch() {
                     replace_import(program.0.cast(), c"ExitProcess", ours, &ORIGINAL)
                 })
         };
-        if let Err(error) = replaced {
+        if let Err(error) = &replaced {
             log::write(format_args!("nobody hears when the game ends: {error}"));
         }
-    });
+        replaced.is_ok()
+    })
 }
 
 /// Has the process end without cleaning up the libraries. After Apex was used, that would end with an error, and the launcher would
@@ -61,7 +62,9 @@ pub fn watch() {
 ///
 /// Dalamud and the plugins lose nothing by it: they are done when the game lets go of its framework, and Dalamud does nothing either
 /// when its library hears that the process ends.
-pub fn without_cleaning() {
+///
+/// Returns whether that works.
+pub fn without_cleaning() -> bool {
     IS_SUDDEN.store(true, Ordering::Relaxed);
-    watch();
+    watch()
 }

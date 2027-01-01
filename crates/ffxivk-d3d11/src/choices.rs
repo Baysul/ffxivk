@@ -492,10 +492,12 @@ pub fn load() {
     kept.saved = kept.now;
 }
 
+/// Whoever saves has this until the file is there.
+static SAVING: Mutex<()> = Mutex::new(());
+
 /// Writes down what is new. When this returns, everything that was new before is in the file, also if another thread was at it.
 pub fn save() {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
     // Nobody waits for the disk to know what the player chose.
     let Kept { now, saved } = *kept();
     if now == saved {
@@ -521,8 +523,9 @@ pub fn save() {
 /// The same before the process ends, but never waits for long: after a crash, a thread can have been stopped while it was at it.
 pub fn save_at_the_end() {
     const LONGEST: Duration = Duration::from_millis(500);
-    // What is under way does not count as saved yet.
-    if KEPT.try_lock().is_ok_and(|kept| kept.now == kept.saved) {
+    // Whoever is at it can be writing down what the player has taken back since.
+    let is_idle = SAVING.try_lock().is_ok();
+    if is_idle && KEPT.try_lock().is_ok_and(|kept| kept.now == kept.saved) {
         return;
     }
     let (done, is_done) = mpsc::channel();
