@@ -68,6 +68,58 @@ pub struct Room {
 /// needs that: where a copy to half the size samples exactly between four texels, other programs get another one of them.
 const ENGINE: &CStr = c"ffxivk, with the D3D11 rules of DXVK";
 
+/// What compute shaders can have at most.
+#[derive(Debug, Clone)]
+pub struct ComputeLimits {
+    /// Images that one can write to.
+    pub written_images: u32,
+    /// The threads of a group: on the first two axes, and all of them.
+    pub group: [u32; 2],
+    pub threads: u32,
+    /// Bytes that the threads of a group share.
+    pub shared: u32,
+    /// Parts of a group that run together, if somebody asks for their size.
+    pub subgroups: u32,
+    /// What SPIR-V calls everything else that they can use, by its numbers.
+    pub capabilities: Vec<u32>,
+}
+
+/// The SPIR-V capabilities of compute shaders that the GPU has and that the device is made with.
+fn capabilities(
+    can: &vk::PhysicalDeviceFeatures,
+    v12: &vk::PhysicalDeviceVulkan12Features<'_>,
+    groups: vk::SubgroupFeatureFlags,
+) -> Vec<u32> {
+    use vk::SubgroupFeatureFlags as Groups;
+    let has = |group| groups.contains(group);
+    [
+        // Matrices, shaders, questions about images, and threads that run together: these are always there.
+        (0, true),
+        (1, true),
+        (50, true),
+        (61, true),
+        (9, v12.shader_float16 != 0),
+        (10, can.shader_float64 != 0),
+        (11, can.shader_int64 != 0),
+        (22, can.shader_int16 != 0),
+        (25, can.shader_image_gather_extended != 0),
+        (39, v12.shader_int8 != 0),
+        (49, can.shader_storage_image_extended_formats != 0),
+        (55, can.shader_storage_image_read_without_format != 0),
+        (56, can.shader_storage_image_write_without_format != 0),
+        (62, has(Groups::VOTE)),
+        (63, has(Groups::ARITHMETIC)),
+        (64, has(Groups::BALLOT)),
+        (65, has(Groups::SHUFFLE)),
+        (66, has(Groups::SHUFFLE_RELATIVE)),
+        (67, has(Groups::CLUSTERED)),
+        (68, has(Groups::QUAD)),
+    ]
+    .into_iter()
+    .filter_map(|(number, is_there)| is_there.then_some(number))
+    .collect()
+}
+
 /// For commands that run on their own, while the caller waits.
 struct Once {
     pool: vk::CommandPool,
@@ -87,6 +139,10 @@ pub struct Gpu {
     timestamp_period: f32,
     has_derivatives: bool,
     has_small_numbers: bool,
+    has_small_groups: bool,
+    has_free_images: bool,
+    limits: ComputeLimits,
+    has_group_sums: bool,
     has_budget: bool,
     has_present_timing: bool,
     can_adopt: bool,
@@ -232,6 +288,25 @@ impl Gpu {
     /// Whether shaders can compute with floats of 16 bits and have such numbers in buffers, and can say how many of them run together.
     pub fn has_small_numbers(&self) -> bool {
         self.has_small_numbers
+    }
+
+    /// Whether shaders can write to images without saying their format, to those of the rarer formats, and to five of them at once.
+    pub fn has_free_images(&self) -> bool {
+        self.has_free_images
+    }
+
+    pub fn compute_limits(&self) -> &ComputeLimits {
+        &self.limits
+    }
+
+    /// Whether the threads of a compute shader that run together can add up their numbers.
+    pub fn has_group_sums(&self) -> bool {
+        self.has_group_sums
+    }
+
+    /// Whether 32 threads of a compute shader run together if it asks for that, and otherwise maybe 64.
+    pub fn has_small_groups(&self) -> bool {
+        self.has_small_groups
     }
 
     /// Whether windows can say when a frame was on the screen (`VK_EXT_present_timing`). Not every window can.
@@ -394,6 +469,9 @@ impl Gpu {
                 // `push` panics when the structure has a chain of its own.
                 .extend(&mut features);
             let device = instance.create_device(physical, &info, None)?;
+            let can = features.features;
+            let has_free_images = can.shader_storage_image_write_without_format != 0
+                && can.shader_storage_image_extended_formats != 0;
             let has_small_numbers = v12.shader_float16 != 0
                 && v11.storage_buffer16_bit_access != 0
                 && v13.subgroup_size_control != 0;
@@ -402,8 +480,12 @@ impl Gpu {
                 has_derivatives && derivatives.compute_derivative_group_quads != 0;
 
             let mut heap_properties = HeapProperties::default();
-            let mut properties =
-                vk::PhysicalDeviceProperties2::default().push(&mut heap_properties);
+            let mut groups = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut sums = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default()
+                .push(&mut heap_properties)
+                .push(&mut groups)
+                .push(&mut sums);
             instance.get_physical_device_properties2(physical, &mut properties);
             let limits = &properties.properties.limits;
             let storage_alignment = limits.min_storage_buffer_offset_alignment;
@@ -420,6 +502,33 @@ impl Gpu {
                 timestamp_period,
                 has_derivatives,
                 has_small_numbers,
+                has_free_images: has_free_images
+                    && limits.max_per_stage_descriptor_storage_images >= 5,
+                limits: ComputeLimits {
+                    written_images: limits.max_per_stage_descriptor_storage_images,
+                    group: [
+                        limits.max_compute_work_group_size[0],
+                        limits.max_compute_work_group_size[1],
+                    ],
+                    threads: limits.max_compute_work_group_invocations,
+                    shared: limits.max_compute_shared_memory_size,
+                    subgroups: groups.max_compute_workgroup_subgroups,
+                    capabilities: capabilities(&can, &v12, sums.supported_operations),
+                },
+                has_group_sums: sums
+                    .supported_operations
+                    .contains(vk::SubgroupFeatureFlags::ARITHMETIC)
+                    && sums
+                        .supported_stages
+                        .contains(vk::ShaderStageFlags::COMPUTE),
+                // Where 32 is the most, the driver knows better.
+                has_small_groups: has_small_numbers
+                    && groups.min_subgroup_size <= 32
+                    && groups.max_subgroup_size > 32
+                    && groups.max_compute_workgroup_subgroups >= 2
+                    && groups
+                        .required_subgroup_size_stages
+                        .contains(vk::ShaderStageFlags::COMPUTE),
                 has_budget,
                 has_present_timing,
                 can_adopt,
@@ -507,6 +616,22 @@ impl Gpu {
             );
         }
         can.optimal_tiling_features.contains(features)
+    }
+
+    /// Whether there can be textures of this format and size for all of these uses.
+    pub fn can_make(&self, format: vk::Format, size: [u32; 2], usage: vk::ImageUsageFlags) -> bool {
+        // SAFETY: the device is one of this instance.
+        let can = unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.physical,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        can.is_ok_and(|can| size[0] <= can.max_extent.width && size[1] <= can.max_extent.height)
     }
 
     /// How large the memory is that this kind comes from, in bytes.

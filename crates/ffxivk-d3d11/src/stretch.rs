@@ -31,6 +31,15 @@ pub fn stretch_frame(state: &mut State, frame: &Frame, size: [u32; 2]) -> Result
     for (texture, least) in least {
         resource(texture, ffx::usage::READ_ONLY, dimensions(least))?;
     }
+    use vk::FormatFeatureFlags2 as Can;
+    let gpu = live().device.gpu;
+    if !gpu.supports(
+        color.format(),
+        Can::BLIT_SRC | Can::SAMPLED_IMAGE_FILTER_LINEAR,
+    ) || !gpu.supports(output.format(), Can::BLIT_DST)
+    {
+        return Err("the GPU cannot make this picture larger".into());
+    }
     // SAFETY: both have at least these sizes, and the state sees to it that nothing else uses them.
     unsafe {
         state.insert([color, output], |commands| {

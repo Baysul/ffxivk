@@ -7,6 +7,7 @@
 #![cfg(windows)]
 
 mod anti_lag;
+mod antialiasing;
 mod apex;
 mod between;
 mod choices;
@@ -36,6 +37,7 @@ mod sharing;
 mod stretch;
 mod submit;
 mod system;
+mod techniques;
 mod times;
 mod tones;
 mod upscale;

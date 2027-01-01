@@ -377,13 +377,13 @@ impl State {
     /// # Safety
     /// `record` records valid commands. They leave the textures in the layout that they are in, and use nothing else of
     /// ours.
-    pub unsafe fn insert<const N: usize>(
+    pub unsafe fn insert<'t>(
         &mut self,
-        textures: [&Arc<Texture>; N],
+        textures: impl IntoIterator<Item = &'t Arc<Texture>>,
         record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
     ) -> Result<()> {
         let mut building = self.building("somebody else")?;
-        building.hand_over(textures.map(|texture| &**texture))?;
+        building.hand_over(textures.into_iter().map(|texture| &**texture))?;
         let frame = self.builder.take();
         // SAFETY: as in `share`, and the caller guarantees the rest.
         unsafe {

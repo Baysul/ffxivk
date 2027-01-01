@@ -1,0 +1,21 @@
+ffxivk technique 1
+name Temporal AA
+# about: Blends several full-size frames. Close to FSR 4 and faster, but weaker in fast turns
+
+# The last result, twice as large on both sides, and for how many samples each pixel of it stands.
+image history rgb10a2 2 keep
+image count r16f 1 keep
+# For each block of 2x2 pixels: the logarithm of its nearest depth, and whether a thin object is remembered there.
+image near rg16f 1/2 pair
+# The history at its new place, and what is known about each block.
+image moved r32ui 2 once
+image about rg32ui 1/2 once
+# For each 16x16 pixels: by how much the light changed, and the mean brightness, old and new.
+image light rgba16f 1/16 once
+image means rgba16f 1/16 once
+# Whether the last result belongs to this picture. Until the second pass, this is what the last frame said.
+image belongs r16f 1x1 keep
+
+pass move 1/2 threads 32 reads color depth motion history count near.last belongs writes moved about near light means
+pass cut 8x8 threads 32 reads means writes belongs
+pass correct 1 threads 32 reads color moved about light belongs writes output history count

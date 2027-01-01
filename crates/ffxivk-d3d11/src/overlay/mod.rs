@@ -4,7 +4,7 @@
 //! as the others, and the game's screenshots do not have it. While there is nothing to see, nothing of this runs but
 //! [`numbers::frame`] and the look for the key.
 
-mod input;
+pub mod input;
 mod look;
 pub mod numbers;
 mod panel;

@@ -2,11 +2,11 @@
 //! everything of theirs anew afterwards, for all of these alike.
 
 use crate::fsr::Result;
-use ash::{Device, vk};
+use ash::{Device, TaggedStructure as _, vk};
 
 /// All images are in this layout.
 const LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
-/// Of the shaders' groups, on both axes.
+/// Of the shaders' groups, on both axes, if nobody says something else.
 const GROUP: u32 = 8;
 
 /// A shader that reads some images and writes to others. The bindings are in that order.
@@ -14,10 +14,28 @@ pub struct Shader {
     device: Device,
     reads: u32,
     writes: u32,
-    sampler: vk::Sampler,
+    /// For fractions, and for whole numbers.
+    samplers: [vk::Sampler; 2],
+    whole: Vec<bool>,
     sets: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    group: [u32; 2],
+}
+
+/// What a shader is like.
+#[derive(Debug, Clone, Copy)]
+pub struct Options<'a> {
+    /// How many it reads, and how many it writes to.
+    pub images: [u32; 2],
+    /// How many bytes of them it gets with each dispatch.
+    pub constants: u32,
+    /// How many of its threads run together, if that matters.
+    pub threads: Option<u32>,
+    /// The size of its groups.
+    pub group: [u32; 2],
+    /// Which of the images that it reads have whole numbers. Those have nothing between two texels. Without it, none has.
+    pub whole: &'a [bool],
 }
 
 /// An image for a shader.
@@ -94,14 +112,37 @@ impl Shader {
         [reads, writes]: [u32; 2],
         constants: u32,
     ) -> Result<Self> {
+        let options = Options {
+            images: [reads, writes],
+            constants,
+            threads: None,
+            group: [GROUP; 2],
+            whole: &[],
+        };
+        // SAFETY: the caller guarantees it.
+        unsafe { Self::with(device, code, options) }
+    }
+
+    /// # Safety
+    /// As for [`Self::new`], and the device allows this number of threads for compute shaders.
+    pub unsafe fn with(device: &Device, code: &[u8], options: Options<'_>) -> Result<Self> {
+        let Options {
+            images: [reads, writes],
+            constants,
+            threads,
+            group,
+            whole,
+        } = options;
         let mut made = Self {
             device: device.clone(),
             reads,
             writes,
-            sampler: vk::Sampler::null(),
+            samplers: [vk::Sampler::null(); 2],
+            whole: whole.into(),
             sets: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
+            group,
         };
         let stage = vk::ShaderStageFlags::COMPUTE;
         let bindings: Vec<_> = (0..reads + writes)
@@ -125,7 +166,11 @@ impl Shader {
         // SAFETY: the infos are complete, and the caller guarantees the code. What is made is destroyed with `made`, also after a
         // failure.
         unsafe {
-            made.sampler = device.create_sampler(&sampler, None)?;
+            made.samplers[0] = device.create_sampler(&sampler, None)?;
+            let nearest = sampler
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST);
+            made.samplers[1] = device.create_sampler(&nearest, None)?;
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
             made.sets = device.create_descriptor_set_layout(&info, None)?;
             let sets = [made.sets];
@@ -140,10 +185,15 @@ impl Shader {
             made.layout = device.create_pipeline_layout(&info, None)?;
             let info = vk::ShaderModuleCreateInfo::default().code(&words);
             let module = device.create_shader_module(&info, None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlagBits::COMPUTE)
                 .module(module)
                 .name(c"main");
+            if let Some(threads) = threads {
+                size = size.required_subgroup_size(threads);
+                stage = stage.push(&mut size);
+            }
             let info = [vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(made.layout)];
@@ -186,6 +236,11 @@ impl Shader {
             ty,
             descriptor_count,
         });
+        // Vulkan does not want to hear of none.
+        let sizes: Vec<_> = sizes
+            .into_iter()
+            .filter(|size| size.descriptor_count > 0)
+            .collect();
         let info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&sizes);
@@ -207,9 +262,11 @@ impl Shader {
             let infos: Vec<_> = used
                 .views
                 .iter()
-                .map(|view| {
+                .enumerate()
+                .map(|(index, view)| {
+                    let is_whole = self.whole.get(index).is_some_and(|is_whole| *is_whole);
                     [vk::DescriptorImageInfo::default()
-                        .sampler(self.sampler)
+                        .sampler(self.samplers[usize::from(is_whole)])
                         .image_view(*view)
                         .image_layout(LAYOUT)]
                 })
@@ -230,7 +287,10 @@ impl Shader {
             device.cmd_bind_descriptor_sets(commands, point, self.layout, 0, &sets, &[]);
             let stage = vk::ShaderStageFlags::COMPUTE;
             device.cmd_push_constants(commands, self.layout, stage, 0, constants);
-            let groups = [width, height].map(|length| length.div_ceil(GROUP));
+            let groups = [
+                width.div_ceil(self.group[0]),
+                height.div_ceil(self.group[1]),
+            ];
             device.cmd_dispatch(commands, groups[0], groups[1], 1);
             Ok(used)
         }
@@ -244,7 +304,9 @@ impl Drop for Shader {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_set_layout(self.sets, None);
-            self.device.destroy_sampler(self.sampler, None);
+            for sampler in self.samplers {
+                self.device.destroy_sampler(sampler, None);
+            }
         }
     }
 }

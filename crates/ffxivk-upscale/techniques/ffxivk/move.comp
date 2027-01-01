@@ -1,0 +1,206 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "antialiasing.glsl"
+
+// The first pass: finds how each block of 2x2 pixels moved, and fetches its history from there.
+//
+// It also remembers thin objects. The samples miss something that is narrower than a pixel in many frames, along several pixels at once.
+// That must not look as if it were gone.
+
+layout(set = 0, binding = 0) uniform sampler2D colorTexture;
+layout(set = 0, binding = 1) uniform sampler2D depthTexture;
+layout(set = 0, binding = 2) uniform sampler2D motionTexture;
+layout(set = 0, binding = 3) uniform sampler2D historyTexture;
+layout(set = 0, binding = 4) uniform sampler2D countTexture;
+layout(set = 0, binding = 5) uniform sampler2D lastNearTexture;
+// A single texel: 0 if the last frame began with another picture altogether. What was remembered then belongs to the one before.
+layout(set = 0, binding = 6) uniform sampler2D belongsTexture;
+// The history at its place in this frame, with three times 10 bits.
+layout(set = 0, binding = 7, r32ui) uniform writeonly uimage2D movedImage;
+// For each block of 2x2 pixels: for how many samples the history of each pixel stands, 8 bits each, and then how much the block moves, in
+// 8 bits, one bit for each pixel that has a history, from the 16th bit on how much it moves fast, and from the 24th bit on whether a thin
+// object was here a few frames ago.
+layout(set = 0, binding = 8, rg32ui) uniform writeonly uimage2D aboutImage;
+// The logarithm of the nearest depth of the block, and for how much longer a thin object is remembered there, from 1 to 0.
+layout(set = 0, binding = 9, rg16f) uniform writeonly image2D nearImage;
+// By how much the light changed since the last frame, for each group.
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D lightImage;
+// For each group: the mean brightness of the new samples and of the history, and how many of the pixels have a history.
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D meansImage;
+
+shared uint moved[SIDE * SIDE];
+// What the new samples have more than the history: the colour and the square of its brightness. And for how many pixels,
+// with the brightness of their new samples and of their history.
+shared vec4 changes[64];
+shared vec3 counts[64];
+// How many of the pixels are thin objects, and how many there are at all: the last groups reach over the edge.
+shared vec2 thins[64];
+
+// What the threads know about their blocks until all of the group are done: the nearest depth, how much of a thin object is there now, what
+// is left of an older one, and how much it is still enough for that.
+struct Block
+{
+    float near, thin, left, calm;
+};
+
+Block move()
+{
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy), corner = block * 2, inside = ivec2(gl_LocalInvocationID.xy);
+    // The nearest surface of the 4x4 pixels around decides about the motion at edges. Depth is reversed: what is near is 1.
+    float nearest = -1.0, near = 0.0, far = 1.0;
+    ivec2 at = corner;
+    // Four at a time, in the order in which the first of the nearest ones counts.
+    vec4 gathered[4];
+    [[unroll]] for (int i = 0; i < 4; i++) gathered[i] = textureGather(depthTexture, vec2(corner + ivec2(i & 1, i >> 1) * 2) / vec2(textureSize(depthTexture, 0)));
+    [[unroll]] for (int i = 0; i < 4; i++) gathered[i] = mix(clamp(gathered[i], 0.0, 1.0), vec4(0.0), isnan(gathered[i]));
+    const int ORDER[4] = int[](3, 2, 0, 1);
+    float around[4][4];
+    [[unroll]] for (int y = -1; y <= 2; y++)
+        [[unroll]] for (int x = -1; x <= 2; x++)
+        {
+            ivec2 place = ivec2(x, y) + 1;
+            float depth = gathered[(place.y >> 1) * 2 + (place.x >> 1)][ORDER[(place.y & 1) * 2 + (place.x & 1)]];
+            // The texture can be larger than what the game draws.
+            bool isInside = all(lessThan(corner + ivec2(x, y), frame.size));
+            if (!isInside) depth = 0.0;
+            // Past the edge it goes on as before, so that nothing ends there.
+            around[y + 1][x + 1] = x >= 0 && corner.x + x >= frame.size.x ? around[y + 1][max(x, 0)]
+                : y >= 0 && corner.y + y >= frame.size.y ? around[max(y, 0)][x + 1] : depth;
+            if (depth > nearest) { nearest = depth; at = corner + ivec2(x, y); }
+            if (x >= 0 && x <= 1 && y >= 0 && y <= 1 && isInside) { near = max(near, depth); far = min(far, depth); }
+        }
+    near = log2(max(near, 1e-6));
+    // A thin object is nearer than both sides in one of four directions. What is only painted on a surface is not.
+    vec4 thin, isReal;
+    [[unroll]] for (int i = 0; i < 4; i++)
+    {
+        isReal[i] = all(lessThan(corner + ivec2(i & 1, i >> 1), frame.size)) ? 1.0 : 0.0;
+        int x = 1 + (i & 1), y = 1 + (i >> 1);
+        float sides = min(min(max(around[y][x - 1], around[y][x + 1]), max(around[y - 1][x], around[y + 1][x])),
+            min(max(around[y - 1][x - 1], around[y + 1][x + 1]), max(around[y - 1][x + 1], around[y + 1][x - 1])));
+        thin[i] = smoothstep(THIN.x, THIN.y, log2(max(around[y][x], 1e-6)) - log2(max(sides, 1e-6))) * isReal[i];
+    }
+    // The motion at the middle of the block, where the jitter put that. The motion of the nearest pixel would be a little off wherever the
+    // camera turns, always to the same side, and the history would drift. It only counts where there is an edge.
+    bool isEdge = log2(max(nearest, 1e-6)) - log2(max(far, 1e-6)) > EDGE;
+    vec2 motion = isEdge ? texelFetch(motionTexture, clamp(at, ivec2(0), frame.size - 1), 0).xy
+        : textureLod(motionTexture, clamp(vec2(corner) + 1.0 + frame.jitter, vec2(0.5), vec2(frame.size) - 0.5) / vec2(textureSize(motionTexture, 0)), 0.0).xy;
+    motion *= frame.motionScale;
+    motion = any(isnan(motion)) || any(isinf(motion)) ? vec2(0.0) : clamp(motion, vec2(-2000.0), vec2(2000.0));
+
+    f16vec3 samples[4], mean = f16vec3(0.0hf);
+    [[unroll]] for (int i = 0; i < 4; i++)
+    {
+        samples[i] = f16vec3(safe(texelFetch(colorTexture, min(corner + ivec2(i & 1, i >> 1), frame.size - 1), 0).rgb));
+        mean += samples[i] * 0.25hf;
+    }
+
+    // Catmull-Rom over 4x4 texels without the four corners. All texels of the block are moved by the same, so they have the same weights
+    // and share what they read.
+    vec2 from = motion * 2.0;
+    ivec2 whole = ivec2(floor(from));
+    vec2 f = from - vec2(whole), f2 = f * f, f3 = f2 * f;
+    f16vec2 weights[4] = f16vec2[](f16vec2(-SHARP * f3 + 2.0 * SHARP * f2 - SHARP * f), f16vec2((2.0 - SHARP) * f3 - (3.0 - SHARP) * f2 + 1.0),
+        f16vec2((SHARP - 2.0) * f3 + (3.0 - 2.0 * SHARP) * f2 + SHARP * f), f16vec2(SHARP * f3 - SHARP * f2));
+    ivec2 first = corner * 2 + whole - 1, end = frame.size * 2 - 1;
+    const vec3 BRIGHTNESS = vec3(0.25, 0.5, 0.25);
+    vec3 before = vec3(0.0);
+    // For how many of its pixels there is a history, and how bright those are now and were before.
+    vec3 known = vec3(0.0);
+    // For each row of 7, the four sums of all its four texels, and those of the two in the middle.
+    f16vec3 rows[7][4], inner[7][4];
+    [[unroll]] for (int y = 0; y < 7; y++)
+    {
+        f16vec3 texels[7];
+        [[unroll]] for (int x = 0; x < 7; x++) texels[x] = f16vec3(texelFetch(historyTexture, clamp(first + ivec2(x, y), ivec2(0), end), 0).rgb);
+        [[unroll]] for (int x = 0; x < 4; x++)
+        {
+            inner[y][x] = texels[x + 1] * weights[1].x + texels[x + 2] * weights[2].x;
+            rows[y][x] = inner[y][x] + texels[x] * weights[0].x + texels[x + 3] * weights[3].x;
+        }
+    }
+    float16_t corners = (weights[0].x + weights[3].x) * (weights[0].y + weights[3].y), scale = 1.0hf / (1.0hf - corners);
+    float speed = length(motion);
+    vec2 place = (vec2(block) + 0.5 + motion * 0.5) / vec2((frame.size + 1) / 2);
+    vec2 last = textureLod(lastNearTexture, place, 0.0).rg;
+    vec4 remembered = textureGather(lastNearTexture, place, 1);
+    float calm = 1.0 - smoothstep(THIN_MOVES.x, THIN_MOVES.y, speed);
+    // Before the first frame, nobody wrote to what is read here.
+    float inherits = frame.isNew == 0 && texelFetch(belongsTexture, ivec2(0), 0).r > 0.5 ? calm : 0.0, left = inherits > 0.0 ? last.y * inherits : 0.0;
+    float isThin = inherits <= 0.0 ? 0.0 : max(max(remembered.x, remembered.y), max(remembered.z, remembered.w)) * inherits;
+    // Something nearer was here a frame ago, so what it hid has no history. But the samples can also have missed a thin object now.
+    bool isHidden = last.x - log2(max(nearest, 1e-6)) > HIDDEN && isThin <= 0.25;
+    // How much it counts as moving, as moving fast, and as a thin object.
+    uvec2 about = uvec2(0u, uint(smoothstep(0.0, MOVES, speed) * 255.0 + 0.5) | uint(smoothstep(4.0, 24.0, speed) * 255.0 + 0.5) << 16
+        | uint(min(isThin * 2.0, 1.0) * 255.0 + 0.5) << 24);
+    [[unroll]] for (int i = 0; i < 4; i++)
+    {
+        ivec2 pixel = corner + ivec2(i & 1, i >> 1);
+        vec2 position = vec2(pixel) + 0.5 + motion;
+        // A last block can reach over the edge.
+        bool isHere = frame.isNew == 0 && !isHidden && all(lessThan(pixel, frame.size)) && all(greaterThanEqual(position, vec2(0.0))) && all(lessThanEqual(position, vec2(frame.size)));
+        vec3 old = vec3(0.0);
+        [[unroll]] for (int s = 0; s < 4; s++)
+        {
+            ivec2 texel = ivec2(i & 1, i >> 1) * 2 + ivec2(s & 1, s >> 1);
+            f16vec3 sum = inner[texel.y][texel.x] * weights[0].y + rows[texel.y + 1][texel.x] * weights[1].y
+                + rows[texel.y + 2][texel.x] * weights[2].y + inner[texel.y + 3][texel.x] * weights[3].y;
+            ivec2 to = inside * 4 + texel;
+            f16vec3 color = isHere ? clamp(sum * scale, 0.0hf, 1.0hf) : mean;
+            // The highest bit says that there is a history.
+            moved[to.y * SIDE + to.x] = packed(vec3(color));
+            old += vec3(color) * 0.25;
+        }
+        before += old * 0.25;
+        if (isHere)
+        {
+            known += vec3(1.0, dot(vec3(samples[i]), BRIGHTNESS), dot(old, BRIGHTNESS)) * 0.25;
+            float count = textureLod(countTexture, position / vec2(frame.size), 0.0).r;
+            about.x |= uint(clamp(count * COUNT_STEPS + 0.5, 0.0, 255.0)) << (8 * i);
+            about.y |= 1u << (8 + i);
+        }
+    }
+    imageStore(aboutImage, block, uvec4(about, 0u, 0u));
+    vec3 change = vec3(mean) - before;
+    float brighter = dot(change, BRIGHTNESS);
+    vec4 all = subgroupAdd(vec4(change, brighter * brighter) * known.x);
+    vec3 count = subgroupAdd(known);
+    vec2 share = subgroupAdd(vec2(dot(thin, vec4(1.0)), dot(isReal, vec4(1.0))));
+    if (subgroupElect())
+    {
+        changes[gl_SubgroupID] = all;
+        counts[gl_SubgroupID] = count;
+        thins[gl_SubgroupID] = share;
+    }
+    return Block(near, max(max(thin.x, thin.y), max(thin.z, thin.w)), left, calm);
+}
+
+void main()
+{
+    Block block = move();
+    barrier();
+    ivec2 group = ivec2(gl_WorkGroupID.xy), inside = ivec2(gl_LocalInvocationID.xy);
+    [[unroll]] for (int i = 0; i < 16; i++)
+    {
+        ivec2 texel = ivec2(i & 3, i >> 2) * 8 + inside;
+        imageStore(movedImage, group * SIDE + texel, uvec4(moved[texel.y * SIDE + texel.x]));
+    }
+    vec2 share = vec2(0.0);
+    for (uint i = 0; i < gl_NumSubgroups; i++) share += thins[i];
+    float thin = block.thin * block.calm * (1.0 - smoothstep(THIN_SHARE.x, THIN_SHARE.y, share.x / max(share.y, 1.0)));
+    imageStore(nearImage, ivec2(gl_GlobalInvocationID.xy), vec4(block.near, max(thin, block.left - 1.0 / THIN_FRAMES), 0.0, 0.0));
+    if (gl_LocalInvocationIndex == 0)
+    {
+        vec4 change = vec4(0.0);
+        vec3 count = vec3(0.0);
+        for (uint i = 0; i < gl_NumSubgroups; i++) { change += changes[i]; count += counts[i]; }
+        change /= max(count.x, 0.001);
+        // Many pixels tell a slow change of the light from chance that a few would not.
+        float brighter = dot(change.rgb, vec3(0.25, 0.5, 0.25));
+        imageStore(meansImage, group, vec4(count.yz / max(count.x, 0.001), count.x / 64.0, 0.0));
+        float scatter = sqrt(max(change.a - brighter * brighter, 0.0));
+        float agreement = abs(brighter) / (scatter * 0.125 + LIGHT_CHANCE);
+        imageStore(lightImage, group, vec4(change.rgb * smoothstep(LIGHT_AGREES.x, LIGHT_AGREES.y, agreement), 0.0));
+    }
+}

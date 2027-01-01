@@ -1484,8 +1484,9 @@ impl<M: Memory, O: Objects> Building<'_, M, O> {
     }
 
     /// Lets somebody else's compute shaders use these textures in any way, right after what was built so far.
-    pub fn hand_over<const N: usize>(&mut self, textures: [&Texture; N]) -> Result<()> {
-        let uses = textures.map(|texture| (&texture.uses, Use::WrittenByCompute));
+    pub fn hand_over<'t>(&mut self, textures: impl IntoIterator<Item = &'t Texture>) -> Result<()> {
+        let uses = textures.into_iter();
+        let uses = uses.map(|texture| (&texture.uses, Use::WrittenByCompute));
         let barrier = self.next_step(uses)?;
         self.builder.step(barrier, Work::Wait);
         Ok(())

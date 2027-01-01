@@ -118,6 +118,10 @@ struct Maker {
 
 impl Amd {
     fn load() -> Result<Self> {
+        // Its shaders are of the same kind as those of the upscaler.
+        if !live().device.gpu.has_derivatives() {
+            return Err("the GPU has no derivatives in compute shaders".into());
+        }
         // SAFETY: this is the name of AMD's library, and the device stays until the process ends.
         let (library, versions) = unsafe {
             let library = Library::load(OsStr::new(LIBRARY));

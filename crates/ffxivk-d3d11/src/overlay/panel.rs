@@ -148,6 +148,7 @@ fn switches(facts: Facts) -> Vec<(Row, State)> {
     };
     let preset = match at_work {
         None => State::Cannot("needs FSR"),
+        Some(Upscaler::Own(_)) => State::Cannot("only for FSR"),
         Some(_) if !dlss::upscalers().is_some_and(Upscalers::has_presets) => {
             State::Cannot("not available")
         }

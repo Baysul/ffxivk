@@ -7,7 +7,7 @@
 //!
 //! `ffxivk.control` is stronger while it is there, see [`control`]: whoever measures needs to know what is on.
 
-use crate::{control, dlss, log, overlay::numbers, pacing};
+use crate::{control, dlss, log, overlay::numbers, pacing, techniques};
 use std::{
     fmt, fs, io,
     path::PathBuf,
@@ -59,10 +59,6 @@ pub trait Named: Copy + PartialEq + 'static {
         known.map(|(value, _)| *value)
     }
 
-    fn next(self) -> Self {
-        self.turned(Turn::On)
-    }
-
     /// The one before or after it. The first and the last one are next to each other.
     fn turned(self, turn: Turn) -> Self {
         let count = Self::ALL.len();
@@ -102,23 +98,53 @@ impl Named for bool {
 pub enum Upscaler {
     Fsr4,
     Fsr3,
-}
-
-impl Named for Upscaler {
-    const ALL: &'static [(Self, &'static str)] = &[(Self::Fsr4, "fsr4"), (Self::Fsr3, "fsr3")];
+    /// An antialiasing technique with this name, without any upscaling. It does not have to be there, see [`techniques`].
+    Own(&'static str),
 }
 
 impl Upscaler {
-    pub const fn label(self) -> &'static str {
+    /// Before the names of techniques other than our own, which cannot be mistaken for something else then.
+    const OTHER: &'static str = "aa:";
+
+    pub fn label(self) -> &'static str {
         match self {
             Self::Fsr4 => "FSR 4",
             Self::Fsr3 => "FSR 3.1",
+            Self::Own(name) => techniques::find(name).map_or(name, |known| known.label),
         }
     }
 
-    /// All of them, this one first, in the order in which a click goes through them.
-    pub fn and_others(self) -> impl Iterator<Item = Self> {
-        std::iter::successors(Some(self), |last| Some(last.next())).take(Self::ALL.len())
+    /// All that there can be now, in the order in which a click goes through them.
+    pub fn all() -> impl Iterator<Item = Self> {
+        let ours = techniques::names().into_iter().map(Self::Own);
+        [Self::Fsr4, Self::Fsr3].into_iter().chain(ours)
+    }
+
+    pub fn is_own(self) -> bool {
+        matches!(self, Self::Own(_))
+    }
+
+    /// As the settings call it.
+    fn name(self) -> String {
+        match self {
+            Self::Fsr4 => "fsr4".into(),
+            Self::Fsr3 => "fsr3".into(),
+            Self::Own(techniques::OURS) => techniques::OURS.into(),
+            Self::Own(name) => format!("{}{name}", Self::OTHER),
+        }
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let other = text.strip_prefix(Self::OTHER);
+        match text {
+            "fsr4" => Some(Self::Fsr4),
+            "fsr3" => Some(Self::Fsr3),
+            techniques::OURS => Some(Self::Own(techniques::OURS)),
+            // Its file can still come.
+            _ => other
+                .filter(|name| techniques::is_name(name))
+                .map(|name| Self::Own(techniques::lasting(name))),
+        }
     }
 }
 
@@ -426,7 +452,7 @@ impl Choices {
             "corner" => put(&mut self.corner, value),
             "background" => put(&mut self.background, value),
             "key" => self.key = Key::read(value).unwrap_or(self.key),
-            "upscaler" => put(&mut self.upscaler, value),
+            "upscaler" => self.upscaler = Upscaler::read(value).unwrap_or(self.upscaler),
             "preset" => put(&mut self.preset, value),
             "generation" => put(&mut self.generation, value),
             "generator" => put(&mut self.generator, value),
@@ -445,7 +471,7 @@ impl Choices {
             ("corner", self.corner.name().into()),
             ("background", self.background.name().into()),
             ("key", self.key.to_string()),
-            ("upscaler", self.upscaler.name().into()),
+            ("upscaler", self.upscaler.name()),
             ("preset", self.preset.name().into()),
             ("generation", self.generation.name().into()),
             ("generator", self.generator.name().into()),

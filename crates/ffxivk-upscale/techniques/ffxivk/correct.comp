@@ -1,0 +1,161 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "antialiasing.glsl"
+
+// The second pass: compares each new sample with what the history says about its place, and puts the history right.
+//
+// Where the differences around a pixel agree with each other, the history is wrong there: the light changed, or something else is there now.
+// Then it is moved by what they have in common, and keeps its detail. Where they do not agree, they are only the pattern in which the samples
+// hit edges and textures. Then each one counts for as much as one sample does next to all those that the history stands for.
+//
+// Something thinner than a pixel is not in every frame. Where one was a few frames ago, the history may show it although no new sample does.
+
+layout(set = 0, binding = 0) uniform sampler2D colorTexture;
+layout(set = 0, binding = 1) uniform usampler2D movedTexture;
+layout(set = 0, binding = 2) uniform usampler2D aboutTexture;
+layout(set = 0, binding = 3) uniform sampler2D lightTexture;
+layout(set = 0, binding = 4) uniform sampler2D belongsTexture;
+layout(set = 0, binding = 5) uniform writeonly image2D outputImage;
+layout(set = 0, binding = 6, rgb10_a2) uniform writeonly image2D historyImage;
+layout(set = 0, binding = 7, r16f) uniform writeonly image2D countImage;
+
+vec3 toYCoCg(vec3 c) { return vec3(dot(c, vec3(0.25, 0.5, 0.25)), 0.5 * (c.r - c.b), dot(c, vec3(-0.25, 0.5, -0.25))); }
+vec3 fromYCoCg(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+
+// The samples and their differences, for the pixels of the group and one more on each side.
+const int WIDE = 10;
+shared f16vec2 colorsXy[WIDE * WIDE], errorsXy[WIDE * WIDE];
+shared f16vec2 lastOnes[WIDE * WIDE];
+shared uint finished[256];
+
+void load(int index)
+{
+    ivec2 pixel = clamp(ivec2(gl_WorkGroupID.xy) * 8 - 1 + ivec2(index % WIDE, index / WIDE), ivec2(0), frame.size - 1);
+    vec3 color = toYCoCg(safe(texelFetch(colorTexture, pixel, 0).rgb));
+    // A sample shows what is at the middle of its pixel, less the jitter. The history has two texels for each pixel.
+    vec2 at = 2.0 * (vec2(pixel) + 0.5 - frame.jitter * FOLLOWS) - 0.5;
+    ivec2 corner = ivec2(floor(at));
+    vec2 f = at - vec2(corner);
+    ivec2 end = frame.size * 2 - 1;
+    vec3 upper = mix(unpacked(texelFetch(movedTexture, clamp(corner, ivec2(0), end), 0).r), unpacked(texelFetch(movedTexture, clamp(corner + ivec2(1, 0), ivec2(0), end), 0).r), f.x);
+    vec3 lower = mix(unpacked(texelFetch(movedTexture, clamp(corner + ivec2(0, 1), ivec2(0), end), 0).r), unpacked(texelFetch(movedTexture, clamp(corner + 1, ivec2(0), end), 0).r), f.x);
+    vec3 error = color - toYCoCg(mix(upper, lower, f.y));
+    colorsXy[index] = f16vec2(color.xy);
+    errorsXy[index] = f16vec2(error.xy);
+    lastOnes[index] = f16vec2(color.z, error.z);
+}
+
+// How much each of three samples in a row counts, by how far it is from a place. Both axes have weights of their own, and the product is right.
+vec3 near(float place, float jitter, float spread)
+{
+    vec3 far = vec3(-1.0, 0.0, 1.0) - jitter - place;
+    vec3 weights = exp(-far * far / (2.0 * spread * spread));
+    return weights / (weights.x + weights.y + weights.z);
+}
+
+void main()
+{
+    ivec2 inside = ivec2(gl_LocalInvocationID.xy), pixel = ivec2(gl_GlobalInvocationID.xy);
+    [[dont_unroll]] for (uint index = gl_LocalInvocationIndex; index < WIDE * WIDE; index += 64) load(int(index));
+    barrier();
+
+    uvec2 about = texelFetch(aboutTexture, pixel >> 1, 0).rg;
+    int part = (pixel.y & 1) * 2 + (pixel.x & 1);
+    float count = float(about.x >> (8 * part) & 255u) / COUNT_STEPS, moves = float(about.y & 255u) / 255.0, thin = float(about.y >> 24) / 255.0;
+    bool isKnown = (about.y >> (8 + part) & 1u) != 0u && texelFetch(belongsTexture, ivec2(0), 0).r > 0.5;
+
+    vec3 aroundX = near(0.0, frame.jitter.x, AROUND), aroundY = near(0.0, frame.jitter.y, AROUND);
+    float ownSpread = mix(OWN_STILL, OWN_MOVING, moves);
+    if (!isKnown) ownSpread = FILL;
+    vec3 ownX[2] = vec3[](near(-0.25, frame.jitter.x, ownSpread), near(0.25, frame.jitter.x, ownSpread));
+    vec3 ownY[2] = vec3[](near(-0.25, frame.jitter.y, ownSpread), near(0.25, frame.jitter.y, ownSpread));
+
+    // By how much the light changed around here. The history follows as a whole, before anything else is asked.
+    vec3 light = isKnown ? toYCoCg(textureLod(lightTexture, (vec2(pixel) + 0.5) / vec2(textureSize(lightTexture, 0) * 16), 0.0).rgb) : vec3(0.0);
+
+    int start = inside.y * WIDE + inside.x;
+    vec3 middle = vec3(colorsXy[start + WIDE + 1], lastOnes[start + WIDE + 1].x);
+    vec3 low = middle, high = middle, sum = vec3(0.0), squares = vec3(0.0), common_ = vec3(0.0);
+    float brightness = 0.0, even = 0.0;
+    vec3 own[4] = vec3[](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    [[unroll]] for (int i = 0; i < 9; i++)
+    {
+        int x = i % 3, y = i / 3, at = start + y * WIDE + x;
+        vec2 rest = vec2(lastOnes[at]);
+        vec3 color = vec3(colorsXy[at], rest.x), error = vec3(errorsXy[at], rest.y) - light;
+        low = min(low, color);
+        high = max(high, color);
+        vec3 away = color - middle;
+        sum += away;
+        squares += away * away;
+        float weight = aroundX[x] * aroundY[y];
+        common_ += error * weight;
+        brightness += error.x * error.x * weight;
+        even += weight * weight;
+        vec3 what = isKnown ? error : color;
+        [[unroll]] for (int s = 0; s < 4; s++) own[s] += what * (ownX[s & 1][x] * ownY[s >> 1][y]);
+    }
+    vec3 parts[4];
+    float next = FIRST;
+    if (isKnown)
+    {
+        // How far the differences are apart, and whether what they have in common is more than chance.
+        float scatter = sqrt(max(brightness - common_.x * common_.x, 0.0));
+        float agreement = abs(common_.x) / (scatter * sqrt(even) + CHANCE);
+        vec2 agrees = mix(AGREES_STILL, AGREES_MOVING, moves * (1.0 - thin));
+        float wrong = smoothstep(agrees.x, agrees.y, agreement) * MOST;
+        vec3 change = common_ * wrong;
+
+        vec3 mean = sum / 9.0, deviation = sqrt(max(squares / 9.0 - mean * mean, vec3(0.0))) * (BOX + BOX_TRUSTED * min(count / 4.0, 1.0));
+        mean += middle;
+        vec3 boxLow = max(low, mean - deviation), boxHigh = min(high, mean + deviation);
+        vec3 centre = (boxLow + boxHigh) * 0.5, extent = max((boxHigh - boxLow) * 0.5, vec3(1.0 / 65536.0));
+        float limit = mix(mix(LONGEST_STILL, LONGEST_MOVING, moves), LONGEST_FAST, float(about.y >> 16 & 255u) / 255.0);
+        limit = mix(limit, max(limit, LONGEST_THIN), thin);
+        vec3 beyond = (high - low) * BEYOND;
+        next = 0.0;
+        [[unroll]] for (int s = 0; s < 4; s++)
+        {
+            vec3 history = light + toYCoCg(unpacked(texelFetch(movedTexture, pixel * 2 + ivec2(s & 1, s >> 1), 0).r));
+            vec3 offset = history + change - centre, units = abs(offset) / extent;
+            float outside = max(units.x, max(units.y, units.z));
+            vec3 kept = mix(centre + offset / max(outside, 1.0), history + change, thin);
+            float stands = min(count / (1.0 + FORGETS * clamp(outside - 1.0, 0.0, 4.0) * (1.0 - thin)), limit);
+            // The nearest sample can still be far from this quarter of the pixel. Then it says less about it.
+            vec2 far = vec2((s & 1) == 0 ? -0.25 : 0.25, (s >> 1) == 0 ? -0.25 : 0.25) + frame.jitter;
+            far -= round(far);
+            float share = exp(-dot(far, far) / (2.0 * REACH * REACH));
+            share += (1.0 - share) * moves * REACH_MOVING;
+            // What the new samples say about it. Where the history is wrong right beside an edge, a difference from its one side can land on
+            // the other. Without a limit that is darker than black.
+            vec3 least = low - beyond, most = high + beyond;
+            least = mix(least, min(least, history), thin);
+            most = mix(most, max(most, history), thin);
+            vec3 told = clamp(history + own[s], least, most);
+            parts[s] = kept + (told - kept) * (share / (stands + share));
+            next += (stands + share) * 0.25;
+        }
+    }
+    else
+        [[unroll]] for (int s = 0; s < 4; s++) parts[s] = own[s];
+
+    // Small steps would be lost in 10 bits. With another number between -0.5 and 0.5 for each texel and frame they are right on average.
+    vec4 noise = (fract(52.9829189 * fract(dot(vec2(pixel) + frame.jitter * 61.7, vec2(0.06711056, 0.00583715))) + vec4(0.0, 0.5, 0.75, 0.25)) - 0.5) / 1023.0;
+    vec3 shown = vec3(0.0);
+    [[unroll]] for (int s = 0; s < 4; s++)
+    {
+        vec3 color = clamp(fromYCoCg(parts[s]), 0.0, 1.0);
+        shown += color * 0.25;
+        finished[(inside.y * 2 + (s >> 1)) * 16 + inside.x * 2 + (s & 1)] = packed(color + noise[s]);
+    }
+    float alpha = texelFetch(colorTexture, pixel, 0).a;
+    imageStore(outputImage, pixel, vec4(shown, isnan(alpha) || isinf(alpha) ? 1.0 : alpha));
+    imageStore(countImage, pixel, vec4(next));
+    // The card is much faster if a group writes whole blocks of 8x8 texels together.
+    barrier();
+    [[unroll]] for (int i = 0; i < 4; i++)
+    {
+        ivec2 texel = ivec2(i & 1, i >> 1) * 8 + inside;
+        imageStore(historyImage, ivec2(gl_WorkGroupID.xy) * 16 + texel, vec4(unpacked(finished[texel.y * 16 + texel.x]), 1.0));
+    }
+}

@@ -8,7 +8,7 @@ use super::{
     panel::{self, Button, LEFT},
     upscaling,
 };
-use crate::{choices::Key, exit, log};
+use crate::{choices::Key, exit, log, techniques};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::{
     Win32::{
@@ -50,6 +50,19 @@ pub fn listen(window: HWND) {
     }
 }
 
+/// Has the game's main thread come by here soon, even if nobody touches anything.
+pub fn wake() {
+    let window = WINDOW.load(Ordering::Relaxed);
+    if window != 0 {
+        let window = HWND(std::ptr::with_exposed_provenance_mut(window as usize));
+        // SAFETY: this only leaves a message that means nothing. If the window is gone, there is an error and no harm.
+        let posted = unsafe { PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0)) };
+        if let Err(error) = posted {
+            log::once(format_args!("the game's window cannot be woken: {error}"));
+        }
+    }
+}
+
 /// # Safety
 /// The system calls this, with a message.
 unsafe extern "system" fn look(code: i32, removed: WPARAM, message: LPARAM) -> LRESULT {
@@ -63,6 +76,7 @@ unsafe extern "system" fn look(code: i32, removed: WPARAM, message: LPARAM) -> L
             {
                 (&raw mut (*place).message).write(WM_NULL);
             }
+            techniques::look();
             if panel::is_open() {
                 // The game's own window can change it, too.
                 upscaling::look();

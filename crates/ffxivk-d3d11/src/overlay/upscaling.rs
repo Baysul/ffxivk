@@ -8,7 +8,7 @@ use super::{
     panel::{BROKEN, NOT_LOADED},
 };
 use crate::{
-    choices::{self, Named as _, Turn, Upscaler},
+    choices::{self, Turn, Upscaler},
     dlss,
     live::MEMORY,
     log,
@@ -149,8 +149,9 @@ pub fn turn(turn: Turn) {
         return;
     };
     look();
-    let all = Upscaler::ALL.iter().map(|(upscaler, _)| *upscaler);
-    let there: Vec<_> = all.filter(|upscaler| upscalers.has(*upscaler)).collect();
+    let there: Vec<_> = Upscaler::all()
+        .filter(|upscaler| upscalers.has(*upscaler))
+        .collect();
     let next = beside(&there, at_work(), turn);
     if let Some(next) = next {
         choices::change(|choices| choices.upscaler = next);

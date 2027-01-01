@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "antialiasing.glsl"
+
+// Between the two passes: finds out whether the camera shows something else altogether. The game does not tell that at every cut in its
+// cutscenes. One group looks at the mean brightness of all 16x16 pixels, new and old. Also in fast motion and when the light changes they
+// go up and down together, but not when there was a cut.
+
+// For each 16x16 pixels: the mean brightness of the new samples and of the history, and how many of the pixels have a history.
+layout(set = 0, binding = 0) uniform sampler2D meansTexture;
+// A single texel: 1 if the history belongs to this picture.
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D belongsImage;
+
+shared vec3 sums[64], squares[64];
+
+void main()
+{
+    // One group is enough for everything, and others would only write to the same place.
+    if (gl_WorkGroupID != uvec3(0)) return;
+    ivec2 size = textureSize(meansTexture, 0);
+    vec3 sum = vec3(0.0), square = vec3(0.0);
+    [[dont_unroll]] for (int i = int(gl_LocalInvocationIndex); i < size.x * size.y; i += 64)
+    {
+        vec3 means = texelFetch(meansTexture, ivec2(i % size.x, i / size.x), 0).rgb;
+        sum += vec3(means.xy, 1.0) * means.z;
+        square += vec3(means.xy * means.xy, means.x * means.y) * means.z;
+    }
+    sum = subgroupAdd(sum);
+    square = subgroupAdd(square);
+    if (subgroupElect())
+    {
+        sums[gl_SubgroupID] = sum;
+        squares[gl_SubgroupID] = square;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex != 0) return;
+    sum = vec3(0.0);
+    square = vec3(0.0);
+    for (uint i = 0; i < gl_NumSubgroups; i++) { sum += sums[i]; square += squares[i]; }
+    vec2 mean = sum.xy / max(sum.z, 0.001);
+    // How far the new ones are apart, the old ones, and both together.
+    vec3 apart = square / max(sum.z, 0.001) - vec3(mean * mean, mean.x * mean.y);
+    apart.xy = max(apart.xy, vec2(0.0));
+    // A new picture that is all the same, such as a black one, tells nothing.
+    bool isCut = apart.x > CUT_LEAST && apart.z < CUT_MATCH * (sqrt(apart.x * apart.y) + 1e-7);
+    imageStore(belongsImage, ivec2(0), vec4(isCut ? 0.0 : 1.0));
+}
