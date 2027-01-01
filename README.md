@@ -13,15 +13,24 @@ It is still in development, so expect bugs.
 
 ## Install
 
-1. Get the [ffxivk launcher](https://github.com/Baysul/ffxivklauncher).
-2. Download ffxivk from the [latest release](https://github.com/Baysul/ffxivk/releases/latest) and unpack it.
-3. In the launcher's folder, run this with the path to the folder you unpacked:
+Get the [ffxivk launcher](https://github.com/Baysul/ffxivklauncher/releases/latest). From version 0.2.0 it downloads the latest stable ffxivk release and checks its signature automatically. It keeps using the installed version if GitHub is unreachable.
+
+### Manual install
+
+To pin a specific build, get the archive and matching `.sig` from [releases](https://github.com/Baysul/ffxivk/releases). Check the signature with [the public key](.github/release-key.der) before unpacking. For example, with OpenSSL 3 or newer, run
+
+```sh
+file=ffxivk-v0.1.0.tar.gz
+openssl dgst -sha256 -verify release-key.der -signature "$file.sig" "$file" && tar -xzf "$file"
+```
+
+In the launcher's source folder, run
 
 ```sh
 scripts/stage-renderer.sh /path/to/ffxivk-v0.1.0
 ```
 
-The launcher uses ffxivk the next time you start the game. Do the same to update it.
+A manually staged build takes priority. To resume automatic updates, move the `renderer` folder out of `~/.local/share/ffxivk/` while the launcher is closed. If you set `renderer_dir` in the launcher settings, remove that override too.
 
 ## Extras
 
@@ -57,7 +66,7 @@ cd ffxivk
 tools/package.sh my-build
 ```
 
-Then install the folder `target/package/ffxivk` as above.
+Then stage the folder `target/package/ffxivk` as in [Manual install](#manual-install).
 
 ## License
 
