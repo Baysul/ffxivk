@@ -1,5 +1,3 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # ffxivk
 
 ffxivk draws Final Fantasy XIV on Linux. It takes the place of DXVK, which normally does that job, and is made for this one game. The goal is a faster game that looks the same.
@@ -64,7 +62,3 @@ Then install the folder `target/package/ffxivk` as above.
 ## License
 
 [GPL-3.0-or-later](LICENSE)
-
----
-
-Created in [T3 Code](https://t3.codes).
